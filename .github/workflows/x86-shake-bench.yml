@@ -18,26 +18,20 @@ jobs:
         run: |
           lscpu | grep -E "Model name|^CPU\(s\)"
           for f in avx2 bmi1 bmi2 avx512f avx512vl sha_ni; do grep -qw $f /proc/cpuinfo && echo "has $f" || echo "no  $f"; done
-      - name: Bench
+      - name: Bench ml-dsa
         run: |
           set -e
-          BASE=$(git rev-parse origin/slh-dsa/shake-batched-wots~1)
-          BATCHED=$(git rev-parse origin/slh-dsa/shake-batched-wots)
+          BASE=$(git rev-parse origin/slh-dsa/shake-batched-wots~2)
           AVX2='keccak = { git = "https://github.com/RustCrypto/sponges", rev = "66d84fc3c5c55856f724383524c57c47329149c8" }'
-          AVX512='keccak = { git = "https://github.com/dignifiedquire/sponges", rev = "131537745285a0c657cc219e7178836e8a4b866f" }'
           run() {
             echo "=================== $1"
-            git checkout -q -f "$2"
-            if [ -n "$3" ]; then
-              printf '%s\n' "$3" > /tmp/patch.txt
+            git checkout -q -f "$BASE"
+            if [ -n "$2" ]; then
+              printf '%s\n' "$2" > /tmp/patch.txt
               sed -i '/^\[patch.crates-io\]/r /tmp/patch.txt' Cargo.toml
             fi
-            cargo bench -q -p slh-dsa --bench sign_verify -- "SHAKE-128s" 2>&1 | grep -E "^(sign|verify)|time:" || true
+            cargo bench -q -p ml-dsa --bench ml_dsa 2>&1 | grep -E "^(keygen|sign|verify|round_trip)|time:" || true
             grep -A2 '^name = "keccak"' Cargo.lock | grep -E "version|source" || true
           }
-          run "master, keccak 0.2.2"            "$BASE"    ""
-          run "master, keccak AVX2 backend"     "$BASE"    "$AVX2"
-          run "master, keccak AVX-512VL PR"     "$BASE"    "$AVX512"
-          run "batched, keccak 0.2.2"           "$BATCHED" ""
-          run "batched, keccak AVX2 backend"    "$BATCHED" "$AVX2"
-          run "batched, keccak AVX-512VL PR"    "$BATCHED" "$AVX512"
+          run "ml-dsa master, keccak 0.2.2"        ""
+          run "ml-dsa master, keccak AVX2 backend" "$AVX2"
