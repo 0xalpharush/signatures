@@ -34,6 +34,19 @@ impl<P: HypertreeParams> HypertreeSig<P> {
             .for_each(|(buf, sig)| sig.write_to(buf));
     }
 
+    pub(crate) fn read_from(&mut self, buf: &[u8]) {
+        debug_assert!(
+            buf.len() == Self::SIZE,
+            "HT deserialize length mismatch: {}, {}",
+            buf.len(),
+            Self::SIZE
+        );
+
+        buf.chunks_exact(XmssSig::<P>::SIZE)
+            .zip(self.0.iter_mut())
+            .for_each(|(buf, sig)| sig.read_from(buf));
+    }
+
     #[cfg(feature = "alloc")]
     pub(crate) fn to_vec(&self) -> alloc::vec::Vec<u8> {
         let mut buf = alloc::vec![0u8; Self::SIZE];
@@ -42,18 +55,9 @@ impl<P: HypertreeParams> HypertreeSig<P> {
     }
 }
 
-impl<P: HypertreeParams> TryFrom<&[u8]> for HypertreeSig<P> {
-    type Error = ();
-
-    fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        if value.len() != Self::SIZE {
-            return Err(());
-        }
-        let sig = value
-            .chunks(XmssSig::<P>::SIZE)
-            .map(|c| XmssSig::try_from(c).unwrap())
-            .collect();
-        Ok(HypertreeSig(sig))
+impl<P: HypertreeParams> Default for HypertreeSig<P> {
+    fn default() -> Self {
+        Self(Array::default())
     }
 }
 

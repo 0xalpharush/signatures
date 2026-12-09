@@ -30,6 +30,16 @@ impl<P: XmssParams> XmssSig<P> {
             .for_each(|(buf, auth)| buf.copy_from_slice(auth.as_slice()));
     }
 
+    pub(crate) fn read_from(&mut self, buf: &[u8]) {
+        debug_assert!(buf.len() == Self::SIZE, "Xmss deserialize length mismatch");
+
+        let (wots, auth) = buf.split_at(WotsSig::<P>::SIZE);
+        self.sig.read_from(wots);
+        auth.chunks_exact(P::N::USIZE)
+            .zip(self.auth.iter_mut())
+            .for_each(|(buf, auth)| auth.copy_from_slice(buf));
+    }
+
     #[cfg(feature = "alloc")]
     #[cfg(test)]
     pub(crate) fn to_vec(&self) -> alloc::vec::Vec<u8> {
@@ -39,23 +49,12 @@ impl<P: XmssParams> XmssSig<P> {
     }
 }
 
-impl<P: XmssParams> TryFrom<&[u8]> for XmssSig<P> {
-    // TODO: Real error
-    type Error = ();
-
-    fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        if value.len() != Self::SIZE {
-            return Err(());
+impl<P: XmssParams> Default for XmssSig<P> {
+    fn default() -> Self {
+        Self {
+            sig: WotsSig::default(),
+            auth: Array::default(),
         }
-        let sig = WotsSig::<P>::try_from(&value[..WotsSig::<P>::SIZE])?;
-        let mut auth = Array::<Array<u8, P::N>, P::HPrime>::default();
-        for i in 0..P::HPrime::USIZE {
-            auth[i].copy_from_slice(
-                &value[WotsSig::<P>::SIZE + i * P::N::USIZE
-                    ..WotsSig::<P>::SIZE + (i + 1) * P::N::USIZE],
-            );
-        }
-        Ok(XmssSig { sig, auth })
     }
 }
 

@@ -37,6 +37,19 @@ impl<P: ForsParams> ForsMTSig<P> {
                 }
             });
     }
+
+    fn read_from(&mut self, slice: &[u8]) {
+        debug_assert!(
+            slice.len() == Self::SIZE,
+            "Reading FORS MT sig from slice of incorrect length"
+        );
+
+        let (sk, auth) = slice.split_at(P::N::USIZE);
+        self.sk.copy_from_slice(sk);
+        auth.chunks_exact(P::N::USIZE)
+            .zip(self.auth.iter_mut())
+            .for_each(|(c, auth)| auth.copy_from_slice(c));
+    }
 }
 
 impl<P: ForsParams> Default for ForsMTSig<P> {
@@ -45,25 +58,6 @@ impl<P: ForsParams> Default for ForsMTSig<P> {
             sk: Array::default(),
             auth: Array::default(),
         }
-    }
-}
-
-impl<P: ForsParams> TryFrom<&[u8]> for ForsMTSig<P> {
-    // TODO - real error type
-    type Error = ();
-    fn try_from(slice: &[u8]) -> Result<Self, Self::Error> {
-        if slice.len() != ForsMTSig::<P>::SIZE {
-            return Err(());
-        }
-        #[allow(deprecated)]
-        let sk = Array::clone_from_slice(&slice[..P::N::USIZE]);
-        let mut auth: Array<Array<u8, P::N>, P::A> = Array::default();
-        for i in 0..P::A::USIZE {
-            auth[i].copy_from_slice(
-                &slice[P::N::USIZE + i * P::N::USIZE..P::N::USIZE + (i + 1) * P::N::USIZE],
-            );
-        }
-        Ok(Self { sk, auth })
     }
 }
 
@@ -77,22 +71,6 @@ impl<P: ForsParams> PartialEq for ForsSignature<P> {
 }
 
 impl<P: ForsParams> Eq for ForsSignature<P> {}
-
-impl<P: ForsParams> TryFrom<&[u8]> for ForsSignature<P> {
-    // TODO - real error type
-    type Error = ();
-    fn try_from(slice: &[u8]) -> Result<Self, Self::Error> {
-        if slice.len() != Self::SIZE {
-            return Err(());
-        }
-        Ok(Self(
-            slice
-                .chunks(ForsMTSig::<P>::SIZE)
-                .map(|c| c.try_into().unwrap())
-                .collect(),
-        ))
-    }
-}
 
 impl<P: ForsParams> Default for ForsSignature<P> {
     fn default() -> Self {
@@ -113,6 +91,18 @@ impl<P: ForsParams> ForsSignature<P> {
             .chunks_exact_mut(ForsMTSig::<P>::SIZE)
             .enumerate()
             .for_each(|(i, c)| self.0[i].write_to(c));
+    }
+
+    pub(crate) fn read_from(&mut self, slice: &[u8]) {
+        debug_assert!(
+            slice.len() == Self::SIZE,
+            "Reading FORS sig from slice of incorrect length"
+        );
+
+        slice
+            .chunks_exact(ForsMTSig::<P>::SIZE)
+            .zip(self.0.iter_mut())
+            .for_each(|(c, sig)| sig.read_from(c));
     }
 
     #[cfg(feature = "alloc")]

@@ -32,6 +32,14 @@ impl<P: WotsParams> WotsSig<P> {
             .for_each(|(buf, sig)| buf.copy_from_slice(sig.as_slice()));
     }
 
+    pub(crate) fn read_from(&mut self, buf: &[u8]) {
+        debug_assert!(buf.len() == Self::SIZE, "WOTS+ deserialize length mismatch");
+
+        buf.chunks_exact(P::N::USIZE)
+            .zip(self.0.iter_mut())
+            .for_each(|(buf, sig)| sig.copy_from_slice(buf));
+    }
+
     #[cfg(feature = "alloc")]
     #[cfg(test)]
     pub(crate) fn to_vec(&self) -> alloc::vec::Vec<u8> {
@@ -41,18 +49,9 @@ impl<P: WotsParams> WotsSig<P> {
     }
 }
 
-impl<P: WotsParams> TryFrom<&[u8]> for WotsSig<P> {
-    type Error = ();
-
-    fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        if value.len() != Self::SIZE {
-            return Err(());
-        }
-        let mut sig = Array::<Array<u8, P::N>, P::WotsSigLen>::default();
-        for i in 0..P::WotsSigLen::USIZE {
-            sig[i].copy_from_slice(&value[i * P::N::USIZE..(i + 1) * P::N::USIZE]);
-        }
-        Ok(WotsSig(sig))
+impl<P: WotsParams> Default for WotsSig<P> {
+    fn default() -> Self {
+        Self(Array::default())
     }
 }
 
