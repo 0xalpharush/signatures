@@ -692,7 +692,7 @@ dependencies = [
 [[package]]
 name = "keccak"
 version = "0.2.3"
-source = "git+https://github.com/0xalpharush/sponges.git?branch=keccak%2Fpar-lanes#7d1153a26ff14005d08522c9f196d63670383191"
+source = "git+https://github.com/0xalpharush/sponges.git?branch=keccak%2Favx512-times8-lanes#ecb3ee92c58c4b965772163a09e77b9f946b2fd1"
 dependencies = [
  "cfg-if",
  "cpufeatures",

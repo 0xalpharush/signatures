@@ -94,5 +94,5 @@ rfc6979 = { path = "./rfc6979" }
 slh-dsa = { path = "./slh-dsa" }
 xmss = { path = "./xmss" }
 
-# The lane-sliced parallel permutation, until it is released.
-keccak = { git = "https://github.com/0xalpharush/sponges.git", branch = "keccak/par-lanes" }
+# The lane-sliced parallel permutation and the eight-way AVX-512 backend, until they are released.
+keccak = { git = "https://github.com/0xalpharush/sponges.git", branch = "keccak/avx512-times8-lanes" }
