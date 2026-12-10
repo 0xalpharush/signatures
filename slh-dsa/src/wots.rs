@@ -10,6 +10,9 @@ const LOG_W: usize = 4;
 const W: u32 = 16;
 const CK_LEN: usize = 3; // Length of a checksum in chunks
 
+/// Number of WOTS+ keys that `wots_pk_gen_many` generates together.
+pub(crate) const KEYS: usize = 8;
+
 fn chain(i: usize) -> u32 {
     i.try_into().expect("chain index is less than 2^32")
 }
@@ -65,30 +68,63 @@ pub(crate) trait WotsParams: HashSuite {
     type WotsSigLen: ArraySize + Debug + Eq; // Number of chunks in a WOTS signature. Must equal WotsSigLen + CK_LEN;
 
     /// Algorithm 5
+    #[cfg(test)]
     fn wots_pk_gen(
         &self,
         sk_seed: &SkSeed<Self::N>,
         adrs: &address::WotsHash,
     ) -> Array<u8, Self::N> {
-        let mut tmp = Array::<Array<u8, Self::N>, Self::WotsSigLen>::default();
+        let mut pk = [Array::default()];
+        self.wots_pk_gen_many(sk_seed, adrs, adrs.key_pair_adrs.get(), &mut pk);
+        let [pk] = pk;
+        pk
+    }
+
+    /// Algorithm 5 for the key pairs `first..first + pk.len()`, at most [`KEYS`] of them.
+    ///
+    /// The chains of all the keys are advanced as one batch: they have the same length, so a
+    /// hash function that computes several values in parallel is kept busy across key boundaries.
+    fn wots_pk_gen_many(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &address::WotsHash,
+        first: u32,
+        pk: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert!(pk.len() <= KEYS);
+        let len = Self::WotsSigLen::USIZE;
+        let count = pk.len() * len;
+        let mut keys = Array::<Array<Array<u8, Self::N>, Self::WotsSigLen>, U<KEYS>>::default();
+
         self.prf_sk_many(
             sk_seed,
             &adrs.prf_adrs(),
-            |adrs, i| adrs.chain_adrs.set(chain(i)),
-            &mut tmp,
+            |adrs, i| {
+                adrs.key_pair_adrs.set(first + chain(i / len));
+                adrs.chain_adrs.set(chain(i % len));
+            },
+            &mut keys.as_flattened_mut()[..count],
         );
 
-        let start = Array::<u32, Self::WotsSigLen>::default();
-        let steps = Array::<u32, Self::WotsSigLen>::from_fn(|_| W - 1);
+        let start = Array::<Array<u32, Self::WotsSigLen>, U<KEYS>>::default();
+        let steps =
+            Array::<Array<u32, Self::WotsSigLen>, U<KEYS>>::from_fn(|_| Array::from_fn(|_| W - 1));
         self.f_chains(
             adrs,
-            |adrs, i| adrs.chain_adrs.set(chain(i)),
-            &mut tmp,
-            &start,
-            &steps,
+            |adrs, i| {
+                adrs.key_pair_adrs.set(first + chain(i / len));
+                adrs.chain_adrs.set(chain(i % len));
+            },
+            &mut keys.as_flattened_mut()[..count],
+            &start.as_flattened()[..count],
+            &steps.as_flattened()[..count],
         );
 
-        self.t(&adrs.pk_adrs(), &tmp)
+        let mut adrs = adrs.pk_adrs();
+        for ((pk, key), key_pair) in pk.iter_mut().zip(keys.iter()).zip(first..) {
+            adrs.key_pair_adrs.set(key_pair);
+            *pk = self.t(&adrs, key);
+        }
     }
 
     // Algorithm 6
