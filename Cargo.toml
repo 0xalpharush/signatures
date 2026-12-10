@@ -93,3 +93,6 @@ ml-dsa = { path = "./ml-dsa" }
 rfc6979 = { path = "./rfc6979" }
 slh-dsa = { path = "./slh-dsa" }
 xmss = { path = "./xmss" }
+
+# The lane-sliced parallel permutation, until it is released.
+keccak = { git = "https://github.com/0xalpharush/sponges.git", branch = "keccak/par-lanes" }
