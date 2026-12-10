@@ -1,6 +1,6 @@
 use core::fmt::Debug;
 
-use crate::address::{Address, WotsHash, WotsPrf};
+use crate::address::{Address, WotsHash};
 use crate::fors::ForsParams;
 use crate::hashes::HashSuite;
 use crate::hypertree::HypertreeParams;
@@ -16,67 +16,42 @@ use hybrid_array::{Array, ArraySize};
 use keccak::{Backend, BackendClosure, Keccak, ParState1600, State1600};
 use typenum::{U, Unsigned};
 
-/// SHAKE256 rate in bytes.
-const RATE: usize = 136;
+/// SHAKE256 rate in 64-bit words.
+const RATE: usize = 17;
 
-/// Absorbs `PK.seed || ADRS || M1 || M2` with the SHAKE256 padding into a fresh Keccak state.
-///
-/// The input is at most 4 * 32 = 128 bytes, so it always fits in a single block.
-fn absorb(pk_seed: &[u8], adrs: &[u8], m1: &[u8], m2: &[u8]) -> State1600 {
-    let mut block = [0u8; RATE];
-    let (seed_end, adrs_end) = (pk_seed.len(), pk_seed.len() + adrs.len());
-    let (m1_end, len) = (adrs_end + m1.len(), adrs_end + m1.len() + m2.len());
-    block[..seed_end].copy_from_slice(pk_seed);
-    block[seed_end..adrs_end].copy_from_slice(adrs);
-    block[adrs_end..m1_end].copy_from_slice(m1);
-    block[m1_end..len].copy_from_slice(m2);
-    block[len] = 0x1f;
-    block[RATE - 1] |= 0x80;
-
-    let mut state = State1600::default();
-    for (word, chunk) in state.iter_mut().zip(block.chunks_exact(8)) {
+/// Reads little-endian words from `bytes`, whose length is a multiple of eight.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn load(bytes: &[u8], words: &mut [u64]) {
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
         *word = u64::from_le_bytes(chunk.try_into().expect("chunk is 8 bytes"));
     }
+}
+
+/// Writes `words` to `bytes` in little-endian order.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn store(words: &[u64], bytes: &mut [u8]) {
+    for (chunk, word) in bytes.chunks_exact_mut(8).zip(words) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// The Keccak state that absorbs `PK.seed || ADRS || M` for a message of `msg` words, with the
+/// SHAKE256 padding in place and the address and message words still zero.
+///
+/// `n`, the address and the message are whole words, and the input is at most 4 * 32 = 128
+/// bytes, so it always fits in a single block.
+fn template(pk_seed: &[u64; 4], n: usize, msg: usize) -> State1600 {
+    let mut state = State1600::default();
+    state[..n].copy_from_slice(&pk_seed[..n]);
+    state[n + ADRS + msg] = 0x1f;
+    state[RATE - 1] ^= 0x80 << 56;
     state
 }
 
-/// Writes the first `N` bytes of SHAKE256 output from a permuted Keccak state.
-fn squeeze<N: ArraySize>(state: &State1600, out: &mut Array<u8, N>) {
-    for (chunk, word) in out.chunks_mut(8).zip(state.iter()) {
-        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
-    }
-}
-
-/// Computes the secret values of a WOTS+ key, as many at a time as the backend supports.
-struct PrfChains<'a, N: ArraySize> {
-    pk_seed: &'a [u8],
-    sk_seed: &'a [u8],
-    adrs: &'a WotsPrf,
-    out: &'a mut [Array<u8, N>],
-}
-
-impl<N: ArraySize> BackendClosure for PrfChains<'_, N> {
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn call_once<B: Backend>(self) {
-        let par_f1600 = B::get_par_f1600();
-        let mut states = ParState1600::<B>::default();
-        let mut adrs = self.adrs.clone();
-        let mut chain = 0u32;
-
-        for group in self.out.chunks_mut(B::ParSize1600::USIZE) {
-            for state in states.iter_mut().take(group.len()) {
-                adrs.chain_adrs.set(chain);
-                chain += 1;
-                *state = absorb(self.pk_seed, adrs.as_ref(), self.sk_seed, &[]);
-            }
-            par_f1600(&mut states);
-            for (state, out) in states.iter().zip(group.iter_mut()) {
-                squeeze(state, out);
-            }
-        }
-    }
-}
+/// Length of an address in words.
+const ADRS: usize = 4;
 
 /// Where the message of each hash in a [`Many`] batch comes from.
 enum Input<'a, N: ArraySize> {
@@ -91,7 +66,7 @@ enum Input<'a, N: ArraySize> {
 /// Independent single-block hashes under one address with a per-hash adjustment, as many at a
 /// time as the backend supports.
 struct Many<'a, N: ArraySize, A, S> {
-    pk_seed: &'a [u8],
+    pk_seed: &'a [u64; 4],
     adrs: &'a A,
     at: S,
     input: Input<'a, N>,
@@ -103,6 +78,17 @@ impl<N: ArraySize, A: Address + Clone, S: Fn(&mut A, usize)> BackendClosure for 
     #[allow(clippy::inline_always)]
     fn call_once<B: Backend>(self) {
         let par_f1600 = B::get_par_f1600();
+        let n = N::USIZE / 8;
+        let msg = n + ADRS;
+        let template = template(
+            self.pk_seed,
+            n,
+            if matches!(self.input, Input::Pairs(_)) {
+                2 * n
+            } else {
+                n
+            },
+        );
         let mut states = ParState1600::<B>::default();
         let mut adrs = self.adrs.clone();
         let mut first = 0;
@@ -111,20 +97,20 @@ impl<N: ArraySize, A: Address + Clone, S: Fn(&mut A, usize)> BackendClosure for 
             for (i, (state, out)) in states.iter_mut().zip(group.iter()).enumerate() {
                 let i = first + i;
                 (self.at)(&mut adrs, i);
-                *state = match self.input {
-                    Input::InPlace => absorb(self.pk_seed, adrs.as_ref(), out, &[]),
-                    Input::Fixed(m) => absorb(self.pk_seed, adrs.as_ref(), m, &[]),
-                    Input::Pairs(pairs) => absorb(
-                        self.pk_seed,
-                        adrs.as_ref(),
-                        &pairs[2 * i],
-                        &pairs[2 * i + 1],
-                    ),
-                };
+                *state = template;
+                load(adrs.as_ref(), &mut state[n..msg]);
+                match self.input {
+                    Input::InPlace => load(out, &mut state[msg..msg + n]),
+                    Input::Fixed(m) => load(m, &mut state[msg..msg + n]),
+                    Input::Pairs(pairs) => {
+                        load(&pairs[2 * i], &mut state[msg..msg + n]);
+                        load(&pairs[2 * i + 1], &mut state[msg + n..msg + 2 * n]);
+                    }
+                }
             }
             par_f1600(&mut states);
             for (state, out) in states.iter().zip(group.iter_mut()) {
-                squeeze(state, out);
+                store(&state[..n], out);
             }
             first += group.len();
         }
@@ -141,21 +127,26 @@ struct Lane {
 
 /// Advances WOTS+ chains, as many at a time as the backend supports.
 ///
-/// Each parallel state advances one chain by one step per permutation. A state whose chain is
-/// finished picks up the next pending chain, so chains of different lengths keep the states full.
-struct Chains<'a, N: ArraySize> {
-    pk_seed: &'a [u8],
+/// Each parallel state advances one chain by one step per permutation, and the value of a chain
+/// stays in its state as words between steps. A state whose chain is finished picks up the next
+/// pending chain, so chains of different lengths keep the states full.
+struct Chains<'a, N: ArraySize, S> {
+    pk_seed: &'a [u64; 4],
     adrs: &'a WotsHash,
+    at: S,
     vals: &'a mut [Array<u8, N>],
     start: &'a [u32],
     steps: &'a [u32],
 }
 
-impl<N: ArraySize> BackendClosure for Chains<'_, N> {
+impl<N: ArraySize, S: Fn(&mut WotsHash, usize)> BackendClosure for Chains<'_, N, S> {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn call_once<B: Backend>(self) {
         let par_f1600 = B::get_par_f1600();
+        let n = N::USIZE / 8;
+        let msg = n + ADRS;
+        let template = template(self.pk_seed, n, n);
         let mut states = ParState1600::<B>::default();
         let mut lanes = Array::<Option<Lane>, B::ParSize1600>::default();
         let mut next = 0;
@@ -169,8 +160,8 @@ impl<N: ArraySize> BackendClosure for Chains<'_, N> {
                     }
                     if next < self.vals.len() {
                         let mut adrs = self.adrs.clone();
-                        adrs.chain_adrs
-                            .set(next.try_into().expect("chain index is less than 2^32"));
+                        (self.at)(&mut adrs, next);
+                        load(&self.vals[next], &mut state[..n]);
                         *lane = Some(Lane {
                             chain: next,
                             adrs,
@@ -182,12 +173,11 @@ impl<N: ArraySize> BackendClosure for Chains<'_, N> {
                 }
                 if let Some(lane) = lane {
                     lane.adrs.hash_adrs.set(lane.hash);
-                    *state = absorb(
-                        self.pk_seed,
-                        lane.adrs.as_ref(),
-                        &self.vals[lane.chain],
-                        &[],
-                    );
+                    let mut value = [0u64; 4];
+                    value[..n].copy_from_slice(&state[..n]);
+                    *state = template;
+                    load(lane.adrs.as_ref(), &mut state[n..msg]);
+                    state[msg..msg + n].copy_from_slice(&value[..n]);
                     busy = true;
                 }
             }
@@ -199,10 +189,10 @@ impl<N: ArraySize> BackendClosure for Chains<'_, N> {
 
             for (slot, state) in lanes.iter_mut().zip(states.iter()) {
                 if let Some(lane) = slot {
-                    squeeze(state, &mut self.vals[lane.chain]);
                     lane.hash += 1;
                     lane.left -= 1;
                     if lane.left == 0 {
+                        store(&state[..n], &mut self.vals[lane.chain]);
                         *slot = None;
                     }
                 }
@@ -219,9 +209,9 @@ pub struct Shake<N, M> {
     _n: core::marker::PhantomData<N>,
     _m: core::marker::PhantomData<M>,
     cached_hasher: Shake256,
-    /// `PK.seed` in its first `N` bytes, for the hashes that are computed directly on Keccak
-    /// states.
-    pk_seed: [u8; 32],
+    /// `PK.seed` as the first `N / 8` words of a Keccak state, for the hashes that are computed
+    /// directly on Keccak states.
+    pk_seed: [u64; 4],
     keccak: Keccak,
 }
 
@@ -234,8 +224,8 @@ where
     type M = M;
 
     fn new_from_pk_seed(pk_seed: &PkSeed<Self::N>) -> Self {
-        let mut seed = [0u8; 32];
-        seed[..N::USIZE].copy_from_slice(pk_seed.as_ref());
+        let mut seed = [0u64; 4];
+        load(pk_seed.as_ref(), &mut seed);
 
         Self {
             _n: core::marker::PhantomData,
@@ -341,7 +331,7 @@ where
         out: &mut [Array<u8, Self::N>],
     ) {
         self.keccak.with_backend(Many {
-            pk_seed: &self.pk_seed[..N::USIZE],
+            pk_seed: &self.pk_seed,
             adrs,
             at,
             input: Input::Fixed(sk_seed.as_ref()),
@@ -356,7 +346,7 @@ where
         vals: &mut [Array<u8, Self::N>],
     ) {
         self.keccak.with_backend(Many {
-            pk_seed: &self.pk_seed[..N::USIZE],
+            pk_seed: &self.pk_seed,
             adrs,
             at,
             input: Input::InPlace,
@@ -372,7 +362,7 @@ where
         out: &mut [Array<u8, Self::N>],
     ) {
         self.keccak.with_backend(Many {
-            pk_seed: &self.pk_seed[..N::USIZE],
+            pk_seed: &self.pk_seed,
             adrs,
             at,
             input: Input::Pairs(pairs),
@@ -380,30 +370,18 @@ where
         });
     }
 
-    fn prf_sk_chains(
-        &self,
-        sk_seed: &SkSeed<Self::N>,
-        adrs: &WotsPrf,
-        out: &mut [Array<u8, Self::N>],
-    ) {
-        self.keccak.with_backend(PrfChains {
-            pk_seed: &self.pk_seed[..N::USIZE],
-            sk_seed: sk_seed.as_ref(),
-            adrs,
-            out,
-        });
-    }
-
     fn f_chains(
         &self,
         adrs: &WotsHash,
+        at: impl Fn(&mut WotsHash, usize),
         vals: &mut [Array<u8, Self::N>],
         start: &[u32],
         steps: &[u32],
     ) {
         self.keccak.with_backend(Chains {
-            pk_seed: &self.pk_seed[..N::USIZE],
+            pk_seed: &self.pk_seed,
             adrs,
+            at,
             vals,
             start,
             steps,

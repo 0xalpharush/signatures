@@ -10,6 +10,10 @@ const LOG_W: usize = 4;
 const W: u32 = 16;
 const CK_LEN: usize = 3; // Length of a checksum in chunks
 
+fn chain(i: usize) -> u32 {
+    i.try_into().expect("chain index is less than 2^32")
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WotsSig<P: WotsParams>(Array<Array<u8, P::N>, P::WotsSigLen>);
 
@@ -67,11 +71,22 @@ pub(crate) trait WotsParams: HashSuite {
         adrs: &address::WotsHash,
     ) -> Array<u8, Self::N> {
         let mut tmp = Array::<Array<u8, Self::N>, Self::WotsSigLen>::default();
-        self.prf_sk_chains(sk_seed, &adrs.prf_adrs(), &mut tmp);
+        self.prf_sk_many(
+            sk_seed,
+            &adrs.prf_adrs(),
+            |adrs, i| adrs.chain_adrs.set(chain(i)),
+            &mut tmp,
+        );
 
         let start = Array::<u32, Self::WotsSigLen>::default();
         let steps = Array::<u32, Self::WotsSigLen>::from_fn(|_| W - 1);
-        self.f_chains(adrs, &mut tmp, &start, &steps);
+        self.f_chains(
+            adrs,
+            |adrs, i| adrs.chain_adrs.set(chain(i)),
+            &mut tmp,
+            &start,
+            &steps,
+        );
 
         self.t(&adrs.pk_adrs(), &tmp)
     }
@@ -91,13 +106,24 @@ pub(crate) trait WotsParams: HashSuite {
         let mut msg_csum = msg.iter().chain(csum_chunks.iter());
 
         let mut sig = Array::<Array<u8, Self::N>, Self::WotsSigLen>::default();
-        self.prf_sk_chains(sk_seed, &adrs.prf_adrs(), &mut sig);
+        self.prf_sk_many(
+            sk_seed,
+            &adrs.prf_adrs(),
+            |adrs, i| adrs.chain_adrs.set(chain(i)),
+            &mut sig,
+        );
 
         let start = Array::<u32, Self::WotsSigLen>::default();
         let steps = Array::<u32, Self::WotsSigLen>::from_fn(|_| {
             u32::from(*msg_csum.next().expect("one chunk per chain"))
         });
-        self.f_chains(adrs, &mut sig, &start, &steps);
+        self.f_chains(
+            adrs,
+            |adrs, i| adrs.chain_adrs.set(chain(i)),
+            &mut sig,
+            &start,
+            &steps,
+        );
 
         WotsSig(sig)
     }
@@ -120,7 +146,13 @@ pub(crate) trait WotsParams: HashSuite {
         let steps = Array::<u32, Self::WotsSigLen>::from_fn(|i| W - 1 - start[i]);
 
         let mut tmp = sig.0.clone();
-        self.f_chains(adrs, &mut tmp, &start, &steps);
+        self.f_chains(
+            adrs,
+            |adrs, i| adrs.chain_adrs.set(chain(i)),
+            &mut tmp,
+            &start,
+            &steps,
+        );
 
         self.t(&adrs.pk_adrs(), &tmp)
     }
