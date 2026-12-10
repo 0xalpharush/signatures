@@ -94,5 +94,5 @@ rfc6979 = { path = "./rfc6979" }
 slh-dsa = { path = "./slh-dsa" }
 xmss = { path = "./xmss" }
 
-# Use the AVX2 and AVX-512VL backends until the next keccak release.
-keccak = { git = "https://github.com/RustCrypto/sponges.git" }
+# Experiment: an AVX-512 backend that permutes eight states at once.
+keccak = { git = "https://github.com/0xalpharush/sponges.git", branch = "keccak/avx512-times8" }
