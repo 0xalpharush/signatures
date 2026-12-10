@@ -117,6 +117,72 @@ impl<N: ArraySize, A: Address + Clone, S: Fn(&mut A, usize)> BackendClosure for 
     }
 }
 
+/// Independent hashes of `PK.seed || ADRS || M` for messages of any one length, as many at a time
+/// as the backend supports.
+struct Sponges<'a, N: ArraySize, L: ArraySize, A, S> {
+    pk_seed: &'a [u64; 4],
+    adrs: &'a A,
+    at: S,
+    m: &'a [Array<Array<u8, N>, L>],
+    out: &'a mut [Array<u8, N>],
+}
+
+impl<N: ArraySize, L: ArraySize, A: Address + Clone, S: Fn(&mut A, usize)> BackendClosure
+    for Sponges<'_, N, L, A, S>
+{
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn call_once<B: Backend>(self) {
+        let par_f1600 = B::get_par_f1600();
+        let n = N::USIZE / 8;
+        let msg = n + ADRS;
+        // The input in words, which the padding follows.
+        let len = msg + L::USIZE * n;
+        let blocks = len / RATE + 1;
+        let mut states = ParState1600::<B>::default();
+        let mut adrs_words = Array::<[u64; ADRS], B::ParSize1600>::default();
+        let mut adrs = self.adrs.clone();
+        let mut first = 0;
+
+        for (group, m) in self
+            .out
+            .chunks_mut(B::ParSize1600::USIZE)
+            .zip(self.m.chunks(B::ParSize1600::USIZE))
+        {
+            for (i, (state, words)) in states.iter_mut().zip(adrs_words.iter_mut()).enumerate() {
+                (self.at)(&mut adrs, first + i);
+                load(adrs.as_ref(), words);
+                *state = State1600::default();
+            }
+            for block in 0..blocks {
+                for ((state, adrs), m) in states.iter_mut().zip(adrs_words.iter()).zip(m) {
+                    let m = m.as_flattened();
+                    for (word, i) in state[..RATE].iter_mut().zip((block * RATE)..=len) {
+                        *word ^= if i < n {
+                            self.pk_seed[i]
+                        } else if i < msg {
+                            adrs[i - n]
+                        } else if i < len {
+                            let at = 8 * (i - msg);
+                            u64::from_le_bytes(m[at..at + 8].try_into().expect("8 bytes"))
+                        } else {
+                            0x1f
+                        };
+                    }
+                    if block == blocks - 1 {
+                        state[RATE - 1] ^= 0x80 << 56;
+                    }
+                }
+                par_f1600(&mut states);
+            }
+            for (state, out) in states.iter().zip(group.iter_mut()) {
+                store(&state[..n], out);
+            }
+            first += group.len();
+        }
+    }
+}
+
 /// A WOTS+ chain being advanced in one of the parallel Keccak states.
 struct Lane {
     chain: usize,
@@ -366,6 +432,22 @@ where
             adrs,
             at,
             input: Input::Pairs(pairs),
+            out,
+        });
+    }
+
+    fn t_many<A: Address + Clone, L: ArraySize>(
+        &self,
+        adrs: &A,
+        at: impl Fn(&mut A, usize),
+        m: &[Array<Array<u8, Self::N>, L>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        self.keccak.with_backend(Sponges {
+            pk_seed: &self.pk_seed,
+            adrs,
+            at,
+            m,
             out,
         });
     }

@@ -120,11 +120,12 @@ pub(crate) trait WotsParams: HashSuite {
             &steps.as_flattened()[..count],
         );
 
-        let mut adrs = adrs.pk_adrs();
-        for ((pk, key), key_pair) in pk.iter_mut().zip(keys.iter()).zip(first..) {
-            adrs.key_pair_adrs.set(key_pair);
-            *pk = self.t(&adrs, key);
-        }
+        self.t_many(
+            &adrs.pk_adrs(),
+            |adrs, i| adrs.key_pair_adrs.set(first + chain(i)),
+            &keys[..pk.len()],
+            pk,
+        );
     }
 
     // Algorithm 6

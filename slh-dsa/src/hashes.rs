@@ -113,6 +113,23 @@ pub(crate) trait HashSuite: Sized + Clone + Debug {
         }
     }
 
+    /// `t` for many independent messages: `out[i]` is the hash of `m[i]` under `adrs` after
+    /// `at(&mut adrs, i)`.
+    /// May be reimplemented to compute several values in parallel.
+    fn t_many<A: Address + Clone, L: ArraySize>(
+        &self,
+        adrs: &A,
+        at: impl Fn(&mut A, usize),
+        m: &[Array<Array<u8, Self::N>, L>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        let mut adrs = adrs.clone();
+        for (i, (out, m)) in out.iter_mut().zip(m).enumerate() {
+            at(&mut adrs, i);
+            *out = self.t(&adrs, m);
+        }
+    }
+
     /// The WOTS+ chaining function (FIPS-205 Algorithm 4) applied to many chains: `vals[i]` is
     /// replaced by the result of applying `f` to it `steps[i]` times, starting at hash address
     /// `start[i]`, under `adrs` after `at(&mut adrs, i)`.
