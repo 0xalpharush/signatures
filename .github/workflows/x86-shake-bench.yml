@@ -32,8 +32,10 @@ jobs:
             if [ -n "$3" ]; then
               printf '%s\n' "$3" > /tmp/patch.txt
               sed -i '/^\[patch.crates-io\]/r /tmp/patch.txt' Cargo.toml
+              cargo update -q -p keccak
             fi
-            cargo bench -q -p slh-dsa --bench sign_verify -- "SHAKE-128" 2>&1 | grep -E "^(sign|verify)|time:" || true
+            cargo bench -q -p slh-dsa --bench sign_verify -- "SHAKE-128" > /tmp/bench.log 2>&1 || { tail -30 /tmp/bench.log; exit 1; }
+            grep -E "^(sign|verify)|time:" /tmp/bench.log
             grep -A2 '^name = "keccak"' Cargo.lock | grep -E "source" || true
           }
           run "master, keccak 0.2.2"                      "$BASE"    ""
