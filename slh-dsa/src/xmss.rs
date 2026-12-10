@@ -1,4 +1,4 @@
-use crate::{SkSeed, address, wots::WotsParams, wots::WotsSig};
+use crate::{SkSeed, address, wots::KEYS, wots::WotsParams, wots::WotsSig};
 use core::fmt::Debug;
 use hybrid_array::{Array, ArraySize};
 use typenum::Unsigned;
@@ -59,8 +59,47 @@ impl<P: XmssParams> TryFrom<&[u8]> for XmssSig<P> {
     }
 }
 
+/// Height of the XMSS subtrees whose leaves and levels are each computed as one batch.
+const BATCH_HEIGHT: u32 = KEYS.trailing_zeros();
+
 pub(crate) trait XmssParams: WotsParams + Sized {
     type HPrime: ArraySize + Debug + Eq;
+
+    /// `xmss_node` for `height <= BATCH_HEIGHT`: the WOTS+ keys and then each level of the
+    /// subtree are computed as one batch.
+    fn xmss_subtree(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        node: u32,
+        height: u32,
+        adrs: &address::WotsHash,
+    ) -> Array<u8, Self::N> {
+        debug_assert!(height <= BATCH_HEIGHT);
+        let leaves = 1usize << height;
+        let mut nodes: [Array<u8, Self::N>; KEYS] = core::array::from_fn(|_| Array::default());
+        let mut next: [Array<u8, Self::N>; KEYS / 2] = core::array::from_fn(|_| Array::default());
+
+        self.wots_pk_gen_many(sk_seed, adrs, node << height, &mut nodes[..leaves]);
+
+        let mut adrs = adrs.tree_adrs();
+        for level in 1..=height {
+            let count = leaves >> level;
+            let first = node << (height - level);
+            adrs.tree_height.set(level);
+            self.h_many(
+                &adrs,
+                |adrs, i| {
+                    adrs.tree_index
+                        .set(first + u32::try_from(i).expect("i is less than 2^32"));
+                },
+                &nodes[..2 * count],
+                &mut next[..count],
+            );
+            nodes[..count].clone_from_slice(&next[..count]);
+        }
+        let [root, ..] = nodes;
+        root
+    }
 
     fn xmss_node(
         &self,
@@ -71,10 +110,8 @@ pub(crate) trait XmssParams: WotsParams + Sized {
     ) -> Array<u8, Self::N> {
         debug_assert!(height <= Self::HPrime::U32);
         debug_assert!(node < (1 << (Self::HPrime::U32 - height)));
-        if height == 0 {
-            let mut adrs = adrs.clone();
-            adrs.key_pair_adrs.set(node);
-            self.wots_pk_gen(sk_seed, &adrs)
+        if height <= BATCH_HEIGHT {
+            self.xmss_subtree(sk_seed, node, height, adrs)
         } else {
             let lnode = self.xmss_node(sk_seed, 2 * node, height - 1, adrs);
             let rnode = self.xmss_node(sk_seed, 2 * node + 1, height - 1, adrs);
