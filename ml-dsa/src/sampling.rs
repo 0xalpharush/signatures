@@ -4,7 +4,8 @@ use crate::{
     param::{Eta, MaskSamplingSize},
 };
 use ctutils::{CtLt, CtSelect};
-use hybrid_array::Array;
+use hybrid_array::{Array, typenum::Unsigned};
+use keccak::{Backend, BackendClosure, Keccak, ParState1600, State1600};
 use module_lattice::{ArraySize, Field, Truncate};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
@@ -170,13 +171,88 @@ fn rej_bounded_poly(rho: &[u8], eta: Eta, r: u16) -> Polynomial {
     a
 }
 
+/// SHAKE128 rate in 64-bit words.
+const G_RATE: usize = 21;
+
+/// SHAKE128 blocks squeezed per polynomial before falling back to [`rej_ntt_poly`].
+const G_BLOCKS: usize = 5;
+
+/// Samples the polynomials of `ExpandA` in row-major order, as many at a time as the Keccak
+/// backend permutes in parallel.
+struct ExpandA<'a> {
+    rho: &'a [u8],
+    columns: u8,
+    out: &'a mut [NttPolynomial],
+}
+
+impl BackendClosure for ExpandA<'_> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn call_once<B: Backend>(self) {
+        let par_f1600 = B::get_par_f1600();
+        let mut seed = [0u64; 4];
+        for (word, chunk) in seed.iter_mut().zip(self.rho.chunks_exact(8)) {
+            *word = u64::from_le_bytes(chunk.try_into().expect("chunk is 8 bytes"));
+        }
+        let mut states = ParState1600::<B>::default();
+        // Row and column of the next polynomial.
+        let (mut r, mut s) = (0u8, 0u8);
+
+        for group in self.out.chunks_mut(B::ParSize1600::USIZE) {
+            // Absorb `rho || s || r` with the SHAKE128 padding, all in the first block.
+            let mut index = Array::<(u8, u8), B::ParSize1600>::default();
+            for (state, index) in states.iter_mut().zip(index.iter_mut()).take(group.len()) {
+                *index = (r, s);
+                *state = State1600::default();
+                state[..4].copy_from_slice(&seed);
+                state[4] = u64::from(s) | (u64::from(r) << 8) | (0x1f << 16);
+                state[G_RATE - 1] ^= 0x80 << 56;
+                s += 1;
+                if s == self.columns {
+                    (r, s) = (r + 1, 0);
+                }
+            }
+
+            let mut filled = Array::<usize, B::ParSize1600>::default();
+            for _ in 0..G_BLOCKS {
+                par_f1600(&mut states);
+                for ((state, a), j) in states.iter().zip(group.iter_mut()).zip(filled.iter_mut()) {
+                    let mut block = [0u8; 8 * G_RATE];
+                    for (chunk, word) in block.chunks_exact_mut(8).zip(state.iter()) {
+                        chunk.copy_from_slice(&word.to_le_bytes());
+                    }
+                    for chunk in block.chunks_exact(3) {
+                        if *j == 256 {
+                            break;
+                        }
+                        if let Some(x) = coeff_from_three_bytes([chunk[0], chunk[1], chunk[2]]) {
+                            a.0[*j] = x;
+                            *j += 1;
+                        }
+                    }
+                }
+            }
+
+            // Astronomically unlikely (~10^-44), but required for correctness.
+            for ((a, j), (r, s)) in group.iter_mut().zip(filled.iter()).zip(index.iter()) {
+                if *j < 256 {
+                    *a = rej_ntt_poly(self.rho, *r, *s);
+                }
+            }
+        }
+    }
+}
+
 // Algorithm 32 ExpandA
 pub(crate) fn expand_a<K: ArraySize, L: ArraySize>(rho: &[u8]) -> NttMatrix<K, L> {
-    NttMatrix::from_fn(|r| {
-        NttVector::new(Array::from_fn(|s| {
-            rej_ntt_poly(rho, Truncate::truncate(r), Truncate::truncate(s))
-        }))
-    })
+    let mut polys = Array::<Array<NttPolynomial, L>, K>::default();
+    Keccak::new().with_backend(ExpandA {
+        rho,
+        columns: Truncate::truncate(L::USIZE),
+        out: polys.as_flattened_mut(),
+    });
+    let mut rows = polys.into_iter();
+    NttMatrix::from_fn(|_| NttVector::new(rows.next().expect("K rows")))
 }
 
 // Algorithm 33 ExpandS
