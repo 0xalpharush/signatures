@@ -13,7 +13,7 @@ use digest::{ExtendableOutput, Update};
 use hybrid_array::typenum::consts::{U16, U30, U32};
 use hybrid_array::typenum::{U24, U34, U39, U42, U47, U49};
 use hybrid_array::{Array, ArraySize};
-use keccak::{Backend, BackendClosure, Keccak, ParState1600, State1600};
+use keccak::{Backend, BackendClosure, Keccak, ParLanes1600, ParState1600, State1600};
 use typenum::{U, Unsigned};
 
 /// SHAKE256 rate in 64-bit words.
@@ -120,16 +120,19 @@ impl<N: ArraySize, A: Address + Clone, S: Fn(&mut A, usize)> BackendClosure for 
 /// A WOTS+ chain being advanced in one of the parallel Keccak states.
 struct Lane {
     chain: usize,
-    adrs: WotsHash,
+    /// The chain's address as words, with the hash address in the high half of the last word.
+    adrs: [u64; ADRS],
     hash: u32,
     left: u32,
 }
 
 /// Advances WOTS+ chains, as many at a time as the backend supports.
 ///
-/// Each parallel state advances one chain by one step per permutation, and the value of a chain
-/// stays in its state as words between steps. A state whose chain is finished picks up the next
-/// pending chain, so chains of different lengths keep the states full.
+/// The states are kept lane-sliced (word i of every state side by side), which is the layout
+/// the SIMD backends permute in, so nothing is transposed between steps. Each state advances one
+/// chain by one step per permutation and the value of a chain stays in its state between steps:
+/// only the address and message words are rewritten. A state whose chain is finished picks up
+/// the next pending chain, so chains of different lengths keep the states full.
 struct Chains<'a, N: ArraySize, S> {
     pk_seed: &'a [u64; 4],
     adrs: &'a WotsHash,
@@ -143,11 +146,11 @@ impl<N: ArraySize, S: Fn(&mut WotsHash, usize)> BackendClosure for Chains<'_, N,
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn call_once<B: Backend>(self) {
-        let par_f1600 = B::get_par_f1600();
+        let perm = B::get_par_f1600_lanes();
         let n = N::USIZE / 8;
         let msg = n + ADRS;
         let template = template(self.pk_seed, n, n);
-        let mut states = ParState1600::<B>::default();
+        let mut st: ParLanes1600<B> = core::array::from_fn(|_| Array::default());
         let mut lanes = Array::<Option<Lane>, B::ParSize1600>::default();
         // Chains are handed out longest first, so the states finish close together instead of
         // one long chain running alone at the end. `want` is the length being handed out and
@@ -157,7 +160,7 @@ impl<N: ArraySize, S: Fn(&mut WotsHash, usize)> BackendClosure for Chains<'_, N,
 
         loop {
             let mut busy = false;
-            for (lane, state) in lanes.iter_mut().zip(states.iter_mut()) {
+            for (l, lane) in lanes.iter_mut().enumerate() {
                 if lane.is_none() {
                     while want > 0 {
                         while next < self.vals.len() && self.steps[next] != want {
@@ -172,10 +175,16 @@ impl<N: ArraySize, S: Fn(&mut WotsHash, usize)> BackendClosure for Chains<'_, N,
                     if want > 0 {
                         let mut adrs = self.adrs.clone();
                         (self.at)(&mut adrs, next);
-                        load(&self.vals[next], &mut state[..n]);
+                        let mut words = [0u64; ADRS];
+                        load(adrs.as_ref(), &mut words);
+                        let mut value = [0u64; 4];
+                        load(&self.vals[next], &mut value[..n]);
+                        for (k, v) in value.iter().take(n).enumerate() {
+                            st[k][l] = *v;
+                        }
                         *lane = Some(Lane {
                             chain: next,
-                            adrs,
+                            adrs: words,
                             hash: self.start[next],
                             left: self.steps[next],
                         });
@@ -183,27 +192,48 @@ impl<N: ArraySize, S: Fn(&mut WotsHash, usize)> BackendClosure for Chains<'_, N,
                     }
                 }
                 if let Some(lane) = lane {
-                    lane.adrs.hash_adrs.set(lane.hash);
-                    let mut value = [0u64; 4];
-                    value[..n].copy_from_slice(&state[..n]);
-                    *state = template;
-                    load(lane.adrs.as_ref(), &mut state[n..msg]);
-                    state[msg..msg + n].copy_from_slice(&value[..n]);
+                    // The previous output (or the starting value) becomes the message.
+                    for k in 0..n {
+                        st[msg + k][l] = st[k][l];
+                        st[k][l] = template[k];
+                    }
+                    st[n][l] = lane.adrs[0];
+                    st[n + 1][l] = lane.adrs[1];
+                    st[n + 2][l] = lane.adrs[2];
+                    // The hash address is the last four bytes of the address, big-endian.
+                    st[n + 3][l] = (lane.adrs[3] & 0xffff_ffff)
+                        | (u64::from(u32::from_le_bytes(lane.hash.to_be_bytes())) << 32);
                     busy = true;
+                } else {
+                    // Idle states still go through the permutation; give them the template's
+                    // capacity words so they do not carry a finished chain's value forward.
+                    for k in 0..n {
+                        st[k][l] = template[k];
+                    }
                 }
             }
             if !busy {
                 break;
             }
+            // The output words of the last permutation overwrote the padding and capacity.
+            for (i, word) in template.iter().enumerate().skip(msg + n) {
+                for w in st[i].iter_mut() {
+                    *w = *word;
+                }
+            }
 
-            par_f1600(&mut states);
+            perm(&mut st);
 
-            for (slot, state) in lanes.iter_mut().zip(states.iter()) {
+            for (l, slot) in lanes.iter_mut().enumerate() {
                 if let Some(lane) = slot {
                     lane.hash += 1;
                     lane.left -= 1;
                     if lane.left == 0 {
-                        store(&state[..n], &mut self.vals[lane.chain]);
+                        let mut value = [0u64; 4];
+                        for (k, v) in value.iter_mut().take(n).enumerate() {
+                            *v = st[k][l];
+                        }
+                        store(&value[..n], &mut self.vals[lane.chain]);
                         *slot = None;
                     }
                 }
