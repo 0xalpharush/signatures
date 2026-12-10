@@ -95,4 +95,4 @@ slh-dsa = { path = "./slh-dsa" }
 xmss = { path = "./xmss" }
 
 # Use the AVX2 and AVX-512VL backends until the next keccak release.
-keccak = { git = "https://github.com/0xalpharush/sponges.git", branch = "keccak/par-lanes" }
+keccak = { git = "https://github.com/0xalpharush/sponges.git", branch = "keccak/avx512-times8-lanes" }
