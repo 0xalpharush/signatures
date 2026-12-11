@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        rust: [1.87.0, stable]
+        rust: [1.89.0, stable]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -52,7 +52,7 @@ jobs:
     strategy:
       matrix:
         rust:
-          - 1.87.0 # MSRV
+          - 1.89.0 # MSRV
           - stable
     steps:
       - uses: actions/checkout@v7
@@ -81,7 +81,7 @@ jobs:
           - thumbv7em-none-eabi
           - wasm32-unknown-unknown
         rust:
-          - 1.87.0 # MSRV
+          - 1.89.0 # MSRV
           - stable
     steps:
       - uses: actions/checkout@v7
