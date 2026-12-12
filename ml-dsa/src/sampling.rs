@@ -177,6 +177,9 @@ const G_RATE: usize = 21;
 /// SHAKE128 blocks squeezed per polynomial before falling back to [`rej_ntt_poly`].
 const G_BLOCKS: usize = 5;
 
+/// Three-byte candidates in a SHAKE128 block.
+const CANDIDATES: usize = 8 * G_RATE / 3;
+
 /// Samples the polynomials of `ExpandA` in row-major order, as many at a time as the Keccak
 /// backend permutes in parallel.
 struct ExpandA<'a> {
@@ -219,18 +222,18 @@ impl BackendClosure for ExpandA<'_> {
             for _ in 0..G_BLOCKS {
                 par_f1600(&mut lanes);
                 for (k, (a, j)) in group.iter_mut().zip(filled.iter_mut()).enumerate() {
-                    let mut block = [0u8; 8 * G_RATE];
-                    for (chunk, lane) in block.chunks_exact_mut(8).zip(lanes.iter()) {
+                    // The rate and a word of padding, so that each candidate is one 32-bit load.
+                    let mut block = [0u8; 8 * (G_RATE + 1)];
+                    for (chunk, lane) in block.chunks_exact_mut(8).zip(&lanes[..G_RATE]) {
                         chunk.copy_from_slice(&lane[k].to_le_bytes());
                     }
                     // Algorithm 14 CoeffFromThreeBytes for every candidate of the block, keeping
                     // those below q without branching on them: nearly all of them are.
-                    let mut accepted = [Elem::new(0); 8 * G_RATE / 3];
+                    let mut accepted = [Elem::new(0); CANDIDATES + 1];
                     let mut n = 0;
-                    for chunk in block.chunks_exact(3) {
-                        let z = (Int::from(chunk[2] & 0x7f) << 16)
-                            | (Int::from(chunk[1]) << 8)
-                            | Int::from(chunk[0]);
+                    for i in 0..CANDIDATES {
+                        let bytes = block[3 * i..3 * i + 4].try_into().expect("4 bytes");
+                        let z = Int::from_le_bytes(bytes) & 0x7f_ffff;
                         accepted[n] = Elem::new(z);
                         n += usize::from(z < BaseField::Q);
                     }
