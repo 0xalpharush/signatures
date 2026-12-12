@@ -5,7 +5,8 @@ use hybrid_array::{
 };
 use module_lattice::{ArraySize, Encode, EncodingSize, VectorEncodingSize};
 
-use crate::algebra::{Elem, Polynomial, Vector};
+use crate::algebra::{BaseField, Elem, Polynomial, Vector};
+use module_lattice::Field;
 
 /// A pair of integers that describes a range
 pub trait RangeEncodingSize {
@@ -70,6 +71,25 @@ where
     fn unpack(enc: &RangeEncodedPolynomial<A, B>) -> Self {
         let a = Elem::new(RangeMin::<A, B>::U32);
         let b = Elem::new(RangeMax::<A, B>::U32);
+        // Twenty-bit values, as `z` has for a gamma1 of 2^19: four to ten bytes, without the
+        // generic decoder's 128-bit shifts. Every 20-bit value is in range.
+        if RangeEncodingBits::<A, B>::USIZE == 20 && (a + b).0 == (1 << 20) - 1 {
+            const MASK: u64 = (1 << 20) - 1;
+            let mut decoded = Self::default();
+            for (out, bytes) in decoded.0.chunks_exact_mut(4).zip(enc.chunks_exact(10)) {
+                let lo = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+                let hi = u64::from(u16::from_le_bytes(bytes[8..].try_into().expect("2 bytes")));
+                let vals = [lo, lo >> 20, lo >> 40, (lo >> 60) | (hi << 4)];
+                for (out, val) in out.iter_mut().zip(vals) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let d = b.0.wrapping_sub((val & MASK) as u32);
+                    // Add q back where the difference is negative.
+                    *out = Elem::new(d.wrapping_add(BaseField::Q & (d >> 31).wrapping_neg()));
+                }
+            }
+            return decoded;
+        }
+
         let mut decoded: Self = Encode::<RangeEncodingBits<A, B>>::decode(enc);
 
         for z in &mut decoded.0 {
