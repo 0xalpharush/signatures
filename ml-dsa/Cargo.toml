@@ -38,7 +38,7 @@ common = { package = "crypto-common", version = "0.2", default-features = false 
 cpufeatures = "0.3"
 ctutils.workspace = true
 hybrid-array.workspace = true
-keccak = { version = "0.2.3", features = ["parallel"] }
+keccak = { version = "0.2.2", features = ["parallel"] }
 module-lattice.workspace = true
 shake.workspace = true
 signature = { version = "3", default-features = false, features = ["digest"] }

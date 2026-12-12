@@ -93,3 +93,6 @@ ml-dsa = { path = "./ml-dsa" }
 rfc6979 = { path = "./rfc6979" }
 slh-dsa = { path = "./slh-dsa" }
 xmss = { path = "./xmss" }
+
+# Eight-wide AVX-512 and lane-sliced parallel permutations, until they are released.
+keccak = { git = "https://github.com/0xalpharush/sponges.git", branch = "keccak/first-block" }

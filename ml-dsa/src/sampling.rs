@@ -5,7 +5,7 @@ use crate::{
 };
 use ctutils::{CtLt, CtSelect};
 use hybrid_array::{Array, typenum::Unsigned};
-use keccak::{Backend, BackendClosure, Keccak, ParState1600, State1600};
+use keccak::{Backend, BackendClosure, Keccak, ParLanes1600};
 use module_lattice::{ArraySize, Field, Truncate};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
@@ -189,24 +189,26 @@ impl BackendClosure for ExpandA<'_> {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn call_once<B: Backend>(self) {
-        let par_f1600 = B::get_par_f1600();
+        let par_f1600 = B::get_par_f1600_lanes();
         let mut seed = [0u64; 4];
         for (word, chunk) in seed.iter_mut().zip(self.rho.chunks_exact(8)) {
             *word = u64::from_le_bytes(chunk.try_into().expect("chunk is 8 bytes"));
         }
-        let mut states = ParState1600::<B>::default();
         // Row and column of the next polynomial.
         let (mut r, mut s) = (0u8, 0u8);
 
         for group in self.out.chunks_mut(B::ParSize1600::USIZE) {
-            // Absorb `rho || s || r` with the SHAKE128 padding, all in the first block.
+            // Absorb `rho || s || r` with the SHAKE128 padding, all in the first block. Lane `i`
+            // holds word `i` of every state.
+            let mut lanes: ParLanes1600<B> = core::array::from_fn(|_| Array::default());
+            for (lane, word) in lanes.iter_mut().zip(seed) {
+                *lane = Array::from_fn(|_| word);
+            }
+            lanes[G_RATE - 1] = Array::from_fn(|_| 0x80 << 56);
             let mut index = Array::<(u8, u8), B::ParSize1600>::default();
-            for (state, index) in states.iter_mut().zip(index.iter_mut()).take(group.len()) {
+            for (word, index) in lanes[4].iter_mut().zip(index.iter_mut()) {
                 *index = (r, s);
-                *state = State1600::default();
-                state[..4].copy_from_slice(&seed);
-                state[4] = u64::from(s) | (u64::from(r) << 8) | (0x1f << 16);
-                state[G_RATE - 1] ^= 0x80 << 56;
+                *word = u64::from(s) | (u64::from(r) << 8) | (0x1f << 16);
                 s += 1;
                 if s == self.columns {
                     (r, s) = (r + 1, 0);
@@ -215,11 +217,11 @@ impl BackendClosure for ExpandA<'_> {
 
             let mut filled = Array::<usize, B::ParSize1600>::default();
             for _ in 0..G_BLOCKS {
-                par_f1600(&mut states);
-                for ((state, a), j) in states.iter().zip(group.iter_mut()).zip(filled.iter_mut()) {
+                par_f1600(&mut lanes);
+                for (k, (a, j)) in group.iter_mut().zip(filled.iter_mut()).enumerate() {
                     let mut block = [0u8; 8 * G_RATE];
-                    for (chunk, word) in block.chunks_exact_mut(8).zip(state.iter()) {
-                        chunk.copy_from_slice(&word.to_le_bytes());
+                    for (chunk, lane) in block.chunks_exact_mut(8).zip(lanes.iter()) {
+                        chunk.copy_from_slice(&lane[k].to_le_bytes());
                     }
                     // Algorithm 14 CoeffFromThreeBytes for every candidate of the block, keeping
                     // those below q without branching on them: nearly all of them are.
