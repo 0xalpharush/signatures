@@ -2,7 +2,7 @@
 
 use crate::{
     B32, B64, EncodedVerifyingKey, MlDsaParams, MuBuilder, Signature,
-    algebra::{Elem, NttMatrix, NttVector, Vector},
+    algebra::{Elem, NttMatrix, NttVector, Polynomial, Vector},
     crypto::H,
     ntt::{Ntt, NttInverse},
     param::ParameterSet,
@@ -42,8 +42,19 @@ struct PrecomputedValues<P: ParameterSet> {
 }
 
 impl<P: MlDsaParams> PrecomputedValues<P> {
+    /// `NTT(t1 * 2^d)`.
+    fn t1_2d_hat(t1: &Vector<P::K>) -> NttVector<P::K> {
+        // The coefficients of `t1` are below 2^10, so shifting by d = 13 leaves them below q.
+        let t1_2d: Vector<P::K> = Vector::new(
+            t1.0.iter()
+                .map(|f| Polynomial::new(f.0.iter().map(|x| Elem::new(x.0 << 13)).collect()))
+                .collect(),
+        );
+        t1_2d.ntt()
+    }
+
     fn new(t1: &Vector<P::K>, enc: &EncodedVerifyingKey<P>, A_hat: NttMatrix<P::K, P::L>) -> Self {
-        let t1_2d_hat = (Elem::new(1 << 13) * t1).ntt();
+        let t1_2d_hat = Self::t1_2d_hat(t1);
         let tr = H::default().absorb(enc).squeeze_new();
 
         Self {
@@ -117,10 +128,11 @@ impl<P: MlDsaParams> VerifyingKey<P> {
 
         let z_hat = sigma.z.ntt();
         let c_hat = c.ntt();
-        let Az_hat = &self.precomputed_values.A_hat * &z_hat;
-        let ct1_2d_hat = &c_hat * &self.precomputed_values.t1_2d_hat;
-
-        let wp_approx = (&Az_hat - &ct1_2d_hat).ntt_inverse();
+        let wp_approx = self
+            .precomputed_values
+            .A_hat
+            .mul_sub(&z_hat, &c_hat, &self.precomputed_values.t1_2d_hat)
+            .ntt_inverse();
         let w1p = sigma.h.use_hint(&wp_approx);
 
         let w1p_tilde = P::encode_w1(&w1p);
@@ -276,9 +288,9 @@ mod stage_profile {
         let a_hat = expand_a::<<P as ParameterSet>::K, <P as ParameterSet>::L>(rho);
         rows.push((
             "pk: NTT(t1 * 2^d)",
-            med(|| (Elem::new(1 << 13) * black_box(&t1)).ntt()),
+            med(|| PrecomputedValues::<P>::t1_2d_hat(black_box(&t1))),
         ));
-        let t1_2d_hat = (Elem::new(1 << 13) * &t1).ntt();
+        let t1_2d_hat = PrecomputedValues::<P>::t1_2d_hat(&t1);
         rows.push((
             "pk: tr = H(pk)",
             med(|| -> B64 { H::default().absorb(black_box(&vk_bytes)).squeeze_new() }),
@@ -308,15 +320,11 @@ mod stage_profile {
         let z_hat = sig.z.ntt();
         rows.push(("v: NTT(c)", med(|| black_box(&c).ntt())));
         let c_hat = c.ntt();
-        rows.push(("v: A * z", med(|| black_box(&a_hat) * black_box(&z_hat))));
-        let az = &a_hat * &z_hat;
         rows.push((
-            "v: c * t1",
-            med(|| black_box(&c_hat) * black_box(&t1_2d_hat)),
+            "v: A * z - c * t1",
+            med(|| black_box(&a_hat).mul_sub(black_box(&z_hat), &c_hat, &t1_2d_hat)),
         ));
-        let ct1 = &c_hat * &t1_2d_hat;
-        rows.push(("v: sub", med(|| black_box(&az) - black_box(&ct1))));
-        let diff = &az - &ct1;
+        let diff = a_hat.mul_sub(&z_hat, &c_hat, &t1_2d_hat);
         rows.push(("v: inverse NTT", med(|| black_box(&diff).ntt_inverse())));
         let wp = diff.ntt_inverse();
         rows.push(("v: UseHint", med(|| sig.h.use_hint(black_box(&wp)))));

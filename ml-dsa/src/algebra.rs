@@ -1,3 +1,4 @@
+use crate::ntt::dot_minus;
 use core::ops::Mul;
 use ctutils::{CtEq, CtGt, CtLt, CtSelect};
 use hybrid_array::{
@@ -37,7 +38,25 @@ impl<K: ArraySize, L: ArraySize> Mul<&NttVector<L>> for &NttMatrix<K, L> {
         NttVector::new(
             self.0
                 .iter()
-                .map(|row| montgomery::pointwise_multiply_accumulate(&row.0, &rhs.0))
+                .map(|row| dot_minus(&row.0, &rhs.0, None))
+                .collect(),
+        )
+    }
+}
+
+impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
+    /// `self * v - c * t`, without reducing the two products separately.
+    pub(crate) fn mul_sub(
+        &self,
+        v: &NttVector<L>,
+        c: &NttPolynomial,
+        t: &NttVector<K>,
+    ) -> NttVector<K> {
+        NttVector::new(
+            self.0
+                .iter()
+                .zip(t.0.iter())
+                .map(|(row, t)| dot_minus(&row.0, &v.0, Some((c, t))))
                 .collect(),
         )
     }
