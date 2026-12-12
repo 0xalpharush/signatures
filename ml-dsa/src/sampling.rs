@@ -221,15 +221,20 @@ impl BackendClosure for ExpandA<'_> {
                     for (chunk, word) in block.chunks_exact_mut(8).zip(state.iter()) {
                         chunk.copy_from_slice(&word.to_le_bytes());
                     }
+                    // Algorithm 14 CoeffFromThreeBytes for every candidate of the block, keeping
+                    // those below q without branching on them: nearly all of them are.
+                    let mut accepted = [Elem::new(0); 8 * G_RATE / 3];
+                    let mut n = 0;
                     for chunk in block.chunks_exact(3) {
-                        if *j == 256 {
-                            break;
-                        }
-                        if let Some(x) = coeff_from_three_bytes([chunk[0], chunk[1], chunk[2]]) {
-                            a.0[*j] = x;
-                            *j += 1;
-                        }
+                        let z = (Int::from(chunk[2] & 0x7f) << 16)
+                            | (Int::from(chunk[1]) << 8)
+                            | Int::from(chunk[0]);
+                        accepted[n] = Elem::new(z);
+                        n += usize::from(z < BaseField::Q);
                     }
+                    let n = n.min(256 - *j);
+                    a.0[*j..*j + n].copy_from_slice(&accepted[..n]);
+                    *j += n;
                 }
             }
 
