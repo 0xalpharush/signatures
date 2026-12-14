@@ -4,7 +4,7 @@ use crate::{
     param::{Eta, MaskSamplingSize},
 };
 use ctutils::{CtLt, CtSelect};
-use hybrid_array::{Array, typenum::Unsigned};
+use hybrid_array::Array;
 use keccak::{Backend, BackendClosure, Keccak, ParLanes1600};
 use module_lattice::{ArraySize, Field, Truncate};
 #[cfg(feature = "zeroize")]
@@ -183,13 +183,13 @@ const CANDIDATES: usize = 8 * G_RATE / 3;
 
 /// Samples the polynomials of `ExpandA` in row-major order, as many at a time as the Keccak
 /// backend permutes in parallel.
-struct ExpandA<'a> {
+struct ExpandA<'a, I> {
     rho: &'a [u8],
     columns: u8,
-    out: &'a mut [NttPolynomial],
+    polys: I,
 }
 
-impl BackendClosure for ExpandA<'_> {
+impl<'a, I: Iterator<Item = &'a mut NttPolynomial>> BackendClosure for ExpandA<'_, I> {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn call_once<B: Backend>(self) {
@@ -201,7 +201,15 @@ impl BackendClosure for ExpandA<'_> {
         // Row and column of the next polynomial.
         let (mut r, mut s) = (0u8, 0u8);
 
-        for group in self.out.chunks_mut(B::ParSize1600::USIZE) {
+        let (columns, mut polys) = (self.columns, self.polys);
+        loop {
+            // The next polynomials of the matrix, one per Keccak state.
+            let mut group: Array<Option<&mut NttPolynomial>, B::ParSize1600> =
+                Array::from_fn(|_| polys.next());
+            if group[0].is_none() {
+                break;
+            }
+
             // Absorb `rho || s || r` with the SHAKE128 padding, all in the first block. Lane `i`
             // holds word `i` of every state.
             let mut lanes: ParLanes1600<B> = core::array::from_fn(|_| Array::default());
@@ -214,7 +222,7 @@ impl BackendClosure for ExpandA<'_> {
                 *index = (r, s);
                 *word = u64::from(s) | (u64::from(r) << 8) | (0x1f << 16);
                 s += 1;
-                if s == self.columns {
+                if s == columns {
                     (r, s) = (r + 1, 0);
                 }
             }
@@ -222,7 +230,12 @@ impl BackendClosure for ExpandA<'_> {
             let mut filled = Array::<usize, B::ParSize1600>::default();
             for _ in 0..G_BLOCKS {
                 par_f1600(&mut lanes);
-                for (k, (a, j)) in group.iter_mut().zip(filled.iter_mut()).enumerate() {
+                for (k, (a, j)) in group
+                    .iter_mut()
+                    .flatten()
+                    .zip(filled.iter_mut())
+                    .enumerate()
+                {
                     // The rate and a word of padding, so that each candidate is one 32-bit load.
                     let mut block = [0u8; 8 * (G_RATE + 1)];
                     for (chunk, lane) in block.chunks_exact_mut(8).zip(&lanes[..G_RATE]) {
@@ -245,9 +258,14 @@ impl BackendClosure for ExpandA<'_> {
             }
 
             // Astronomically unlikely (~10^-44), but required for correctness.
-            for ((a, j), (r, s)) in group.iter_mut().zip(filled.iter()).zip(index.iter()) {
+            for ((a, j), (r, s)) in group
+                .iter_mut()
+                .flatten()
+                .zip(filled.iter())
+                .zip(index.iter())
+            {
                 if *j < 256 {
-                    *a = rej_ntt_poly(self.rho, *r, *s);
+                    **a = rej_ntt_poly(self.rho, *r, *s);
                 }
             }
         }
@@ -256,14 +274,15 @@ impl BackendClosure for ExpandA<'_> {
 
 // Algorithm 32 ExpandA
 pub(crate) fn expand_a<K: ArraySize, L: ArraySize>(rho: &[u8]) -> NttMatrix<K, L> {
-    let mut polys = Array::<Array<NttPolynomial, L>, K>::default();
+    // Sampled in place: the matrix is 30 KiB for ML-DSA-65, and moving it costs as much as
+    // a tenth of the sampling.
+    let mut matrix = NttMatrix::from_fn(|_| NttVector::default());
     Keccak::new().with_backend(ExpandA {
         rho,
         columns: Truncate::truncate(L::USIZE),
-        out: polys.as_flattened_mut(),
+        polys: matrix.polynomials_mut(),
     });
-    let mut rows = polys.into_iter();
-    NttMatrix::from_fn(|_| NttVector::new(rows.next().expect("K rows")))
+    matrix
 }
 
 // Algorithm 33 ExpandS
