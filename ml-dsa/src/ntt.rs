@@ -13,6 +13,15 @@ use module_lattice::{
 ))]
 cpufeatures::new!(avx2_cpuid, "avx2");
 
+/// Whether the CPU supports AVX2.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
+pub(crate) fn has_avx2() -> bool {
+    avx2_cpuid::get()
+}
+
 /// Defines `$name` as `$inner`, which is also compiled for AVX2 and run that way where the CPU
 /// supports it. `$inner` must be `#[inline(always)]` so that both callers compile its arithmetic.
 macro_rules! dispatch {

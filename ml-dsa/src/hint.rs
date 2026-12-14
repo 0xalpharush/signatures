@@ -1,7 +1,7 @@
 #[cfg(test)]
 use crate::algebra::{AlgebraExt, Decompose};
 use crate::{
-    algebra::{BaseField, Elem, Polynomial, Vector, decompose_array, high_bits_array},
+    algebra::{BaseField, Elem, Polynomial, Vector, decompose_array_inline, high_bits_array},
     param::{EncodedHint, SignatureParams},
 };
 #[cfg(test)]
@@ -58,14 +58,13 @@ fn make_hint_polynomial<TwoGamma2: Unsigned>(z: &Polynomial, r: &Polynomial) -> 
     Array::from_fn(|j| (r1[j] ^ v1[j]).wrapping_neg() >> 31 == 1)
 }
 
-/// Algorithm 40 `UseHint` per coefficient, with comparisons as 0 or 1 instead of selects. Out of
-/// line to keep its arrays off the verifier's stack.
-#[inline(never)]
+/// Algorithm 40 `UseHint` per coefficient, with comparisons as 0 or 1 instead of selects.
+#[inline(always)]
 #[allow(clippy::integer_division_remainder_used, reason = "params are public")]
-fn use_hint_polynomial<TwoGamma2: Unsigned>(h: &Array<bool, U256>, r: &Polynomial) -> Polynomial {
+fn use_hint_inline<TwoGamma2: Unsigned>(h: &Array<bool, U256>, r: &Polynomial) -> Polynomial {
     let m = (BaseField::Q - 1) / TwoGamma2::U32;
     let gamma2 = TwoGamma2::U32 / 2;
-    let (r1, r0) = decompose_array::<TwoGamma2>(r.0.as_ref());
+    let (r1, r0) = decompose_array_inline::<TwoGamma2>(r.0.as_ref());
     Polynomial::new(Array::from_fn(|j| {
         let hinted = u32::from(h[j]);
         // r0 in (0, gamma2].
@@ -74,6 +73,30 @@ fn use_hint_polynomial<TwoGamma2: Unsigned>(h: &Array<bool, U256>, r: &Polynomia
         let moved = r1[j] + hinted * (up + (1 - up) * (m - 1));
         Elem::new(moved - m * u32::from(moved >= m))
     }))
+}
+
+/// [`use_hint_inline`], compiled for AVX2 as well and run that way where the CPU supports it.
+/// Out of line to keep its arrays off the verifier's stack.
+#[inline(never)]
+fn use_hint_polynomial<TwoGamma2: Unsigned>(h: &Array<bool, U256>, r: &Polynomial) -> Polynomial {
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    #[allow(unsafe_code)]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2<TwoGamma2: Unsigned>(h: &Array<bool, U256>, r: &Polynomial) -> Polynomial {
+            use_hint_inline::<TwoGamma2>(h, r)
+        }
+
+        if crate::ntt::has_avx2() {
+            // SAFETY: AVX2 support was detected above.
+            return unsafe { avx2::<TwoGamma2>(h, r) };
+        }
+    }
+
+    use_hint_inline::<TwoGamma2>(h, r)
 }
 
 #[derive(Clone, PartialEq, Debug)]
