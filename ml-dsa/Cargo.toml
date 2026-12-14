@@ -35,6 +35,7 @@ zeroize = ["dep:zeroize", "hybrid-array/zeroize", "module-lattice/zeroize", "sha
 
 [dependencies]
 common = { package = "crypto-common", version = "0.2", default-features = false }
+cpufeatures = "0.3"
 ctutils.workspace = true
 hybrid-array.workspace = true
 module-lattice.workspace = true

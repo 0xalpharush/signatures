@@ -1,3 +1,4 @@
+use crate::ntt::dot;
 use core::ops::Mul;
 use ctutils::{CtEq, CtGt, CtLt, CtSelect};
 use hybrid_array::{
@@ -34,12 +35,7 @@ impl<K: ArraySize, L: ArraySize> Mul<&NttVector<L>> for &NttMatrix<K, L> {
     type Output = NttVector<K>;
 
     fn mul(self, rhs: &NttVector<L>) -> Self::Output {
-        NttVector::new(
-            self.0
-                .iter()
-                .map(|row| montgomery::pointwise_multiply_accumulate(&row.0, &rhs.0))
-                .collect(),
-        )
+        NttVector::new(self.0.iter().map(|row| dot(&row.0, &rhs.0)).collect())
     }
 }
 
