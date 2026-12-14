@@ -2,14 +2,14 @@
 
 use crate::{
     B32, B64, EncodedVerifyingKey, MlDsaParams, MuBuilder, Signature,
-    algebra::{Elem, NttMatrix, NttVector, Vector},
+    algebra::{Elem, NttMatrix, NttVector, Polynomial, Vector},
     crypto::H,
     ntt::{Ntt, NttInverse},
-    param::ParameterSet,
-    param::VerifyingKeySize,
+    param::{ParameterSet, SpecD, VerifyingKeySize},
     sampling::{expand_a, sample_in_ball},
 };
 use common::{Key, KeyExport, KeyInit, KeySizeUser};
+use hybrid_array::typenum::Unsigned;
 use module_lattice::MaybeBox;
 use shake::Shake256;
 use signature::{DigestVerifier, Error, MultipartVerifier};
@@ -43,7 +43,16 @@ struct PrecomputedValues<P: ParameterSet> {
 
 impl<P: MlDsaParams> PrecomputedValues<P> {
     fn new(t1: &Vector<P::K>, enc: &EncodedVerifyingKey<P>, A_hat: NttMatrix<P::K, P::L>) -> Self {
-        let t1_2d_hat = (Elem::new(1 << 13) * t1).ntt();
+        // The coefficients of `t1` are below 2^10, so `t1 * 2^d` stays below `q` for d = 13 and
+        // needs no reduction.
+        let t1_2d: Vector<P::K> = Vector::new(
+            t1.0.iter()
+                .map(|f| {
+                    Polynomial::new(f.0.iter().map(|x| Elem::new(x.0 << SpecD::U32)).collect())
+                })
+                .collect(),
+        );
+        let t1_2d_hat = t1_2d.ntt();
         let tr = H::default().absorb(enc).squeeze_new();
 
         Self {
