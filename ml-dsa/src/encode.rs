@@ -3,9 +3,9 @@ use hybrid_array::{
     Array,
     typenum::{Len, Length, Sum, Unsigned},
 };
-use module_lattice::{ArraySize, Encode, EncodingSize, VectorEncodingSize};
+use module_lattice::{ArraySize, Encode, EncodingSize, Field, VectorEncodingSize};
 
-use crate::algebra::{Elem, Polynomial, Vector};
+use crate::algebra::{BaseField, Elem, Polynomial, Vector};
 
 /// A pair of integers that describes a range
 pub trait RangeEncodingSize {
@@ -70,6 +70,41 @@ where
     fn unpack(enc: &RangeEncodedPolynomial<A, B>) -> Self {
         let a = Elem::new(RangeMin::<A, B>::U32);
         let b = Elem::new(RangeMax::<A, B>::U32);
+        let bits = RangeEncodingBits::<A, B>::USIZE;
+
+        // `z` is 18 or 20 bits wide and fills its range, so no value is out of it. Four
+        // coefficients then come from nine or ten bytes with 64-bit shifts, where the generic
+        // decoder shifts a 128-bit word once per coefficient.
+        if (bits == 18 || bits == 20) && (a + b).0 == (1 << bits) - 1 {
+            let mask = (1u64 << bits) - 1;
+            let mut decoded = Self::default();
+            for (out, bytes) in decoded
+                .0
+                .chunks_exact_mut(4)
+                .zip(enc.chunks_exact(bits >> 1))
+            {
+                let (lo, hi) = bytes.split_at(8);
+                let lo = u64::from_le_bytes(lo.try_into().expect("split at 8 bytes"));
+                let hi = hi
+                    .iter()
+                    .rev()
+                    .fold(0, |hi, &byte| (hi << 8) | u64::from(byte));
+                let vals = [
+                    lo,
+                    lo >> bits,
+                    lo >> (2 * bits),
+                    (lo >> (3 * bits)) | (hi << (64 - 3 * bits)),
+                ];
+                for (out, val) in out.iter_mut().zip(vals) {
+                    let val = u32::try_from(val & mask).expect("masked to at most 20 bits");
+                    // `b - val mod q`, adding `q` back where the difference is negative.
+                    let diff = b.0.wrapping_sub(val);
+                    *out = Elem::new(diff.wrapping_add(BaseField::Q & (diff >> 31).wrapping_neg()));
+                }
+            }
+            return decoded;
+        }
+
         let mut decoded: Self = Encode::<RangeEncodingBits<A, B>>::decode(enc);
 
         for z in &mut decoded.0 {
