@@ -13,6 +13,12 @@ use module_lattice::{
 ))]
 cpufeatures::new!(avx2_cpuid, "avx2");
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
+mod avx2;
+
 /// Defines `$name` as `$inner`, which is also compiled for AVX2 and run that way where the CPU
 /// supports it. `$inner` must be `#[inline(always)]` so that both callers compile its arithmetic.
 macro_rules! dispatch {
@@ -107,14 +113,32 @@ fn dot_minus_inner(
     NttPolynomial::new(montgomery::canonicalize::<BaseField>(&acc))
 }
 
-dispatch! {
-    /// FIPS 204 Algorithm 41
-    fn ntt_polynomial(f: &Polynomial) -> NttPolynomial = ntt_inner
+/// FIPS 204 Algorithm 41
+pub(crate) fn ntt_polynomial(f: &Polynomial) -> NttPolynomial {
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    if avx2_cpuid::get() {
+        // SAFETY: AVX2 support was detected above.
+        #[allow(unsafe_code)]
+        return unsafe { avx2::ntt(f) };
+    }
+    ntt_inner(f)
 }
 
-dispatch! {
-    /// FIPS 204 Algorithm 42
-    fn ntt_inverse_polynomial(f: &NttPolynomial) -> Polynomial = ntt_inverse_inner
+/// FIPS 204 Algorithm 42
+pub(crate) fn ntt_inverse_polynomial(f: &NttPolynomial) -> Polynomial {
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    if avx2_cpuid::get() {
+        // SAFETY: AVX2 support was detected above.
+        #[allow(unsafe_code)]
+        return unsafe { avx2::ntt_inverse(f) };
+    }
+    ntt_inverse_inner(f)
 }
 
 dispatch! {
