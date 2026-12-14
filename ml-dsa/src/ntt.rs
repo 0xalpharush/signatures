@@ -66,23 +66,39 @@ fn ntt_inverse_inner(f: &NttPolynomial) -> Polynomial {
     Polynomial::new(montgomery::ntt_inverse(&f.0, &ZETAS))
 }
 
-/// `sum_j a[j] * b[j]` with pointwise products: FIPS 204 Algorithm 45 over a row.
+/// `sum_j a[j] * b[j]`, less `c * d` for a `minus` of `(c, d)`, with pointwise products.
 ///
 /// The terms are accumulated as lanes, so the result is reduced and made canonical once.
 #[inline(always)]
-fn dot_inner(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPolynomial {
+fn dot_minus_inner(
+    a: &[NttPolynomial],
+    b: &[NttPolynomial],
+    minus: Option<(&NttPolynomial, &NttPolynomial)>,
+) -> NttPolynomial {
     const R2: i32 = BaseField::MONTGOMERY.r2();
     const R2_QINV: i32 = BaseField::MONTGOMERY.qinv_multiple(R2);
 
+    #[inline(always)]
+    fn product(a: &NttPolynomial, b: &NttPolynomial) -> impl Iterator<Item = i32> {
+        a.0.iter().zip(b.0.iter()).map(|(a, b)| {
+            let wide = <i32 as Lane>::widening_mul(montgomery::signed(*a), montgomery::signed(*b));
+            montgomery::montgomery_reduce::<BaseField>(wide)
+        })
+    }
+
     assert_eq!(a.len(), b.len(), "operands must have the same length");
     // Each term is in `(-q, q)`.
-    assert!(a.len() <= montgomery::pointwise_max_terms::<BaseField>());
+    assert!(a.len() < montgomery::pointwise_max_terms::<BaseField>());
 
     let mut acc = [0i32; 256];
     for (a, b) in a.iter().zip(b) {
-        for ((acc, a), b) in acc.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
-            let wide = <i32 as Lane>::widening_mul(montgomery::signed(*a), montgomery::signed(*b));
-            *acc += montgomery::montgomery_reduce::<BaseField>(wide);
+        for (acc, term) in acc.iter_mut().zip(product(a, b)) {
+            *acc += term;
+        }
+    }
+    if let Some((c, d)) = minus {
+        for (acc, term) in acc.iter_mut().zip(product(c, d)) {
+            *acc -= term;
         }
     }
     for x in &mut acc {
@@ -102,8 +118,13 @@ dispatch! {
 }
 
 dispatch! {
-    /// `sum_j a[j] * b[j]` with pointwise products: FIPS 204 Algorithm 45 over a row.
-    fn dot(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPolynomial = dot_inner
+    /// `sum_j a[j] * b[j]`, less `c * d` for a `minus` of `(c, d)`: FIPS 204 Algorithm 45 over
+    /// a row.
+    fn dot_minus(
+        a: &[NttPolynomial],
+        b: &[NttPolynomial],
+        minus: Option<(&NttPolynomial, &NttPolynomial)>,
+    ) -> NttPolynomial = dot_minus_inner
 }
 
 pub(crate) trait Ntt {
@@ -155,7 +176,7 @@ impl FullySplitNtt for BaseField {}
 impl MultiplyNtt for BaseField {
     // Algorithm 45 MultiplyNTT
     fn multiply_ntt(lhs: &NttPolynomial, rhs: &NttPolynomial) -> NttPolynomial {
-        dot(slice::from_ref(lhs), slice::from_ref(rhs))
+        dot_minus(slice::from_ref(lhs), slice::from_ref(rhs), None)
     }
 }
 
