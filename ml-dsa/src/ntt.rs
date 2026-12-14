@@ -19,34 +19,6 @@ cpufeatures::new!(avx2_cpuid, "avx2");
 ))]
 mod avx2;
 
-/// Defines `$name` as `$inner`, which is also compiled for AVX2 and run that way where the CPU
-/// supports it. `$inner` must be `#[inline(always)]` so that both callers compile its arithmetic.
-macro_rules! dispatch {
-    ($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = $inner:ident) => {
-        $(#[$meta])*
-        pub(crate) fn $name($($arg: $ty),*) -> $ret {
-            #[cfg(all(
-                any(target_arch = "x86", target_arch = "x86_64"),
-                target_feature = "sse2"
-            ))]
-            #[allow(unsafe_code)]
-            {
-                #[target_feature(enable = "avx2")]
-                unsafe fn avx2($($arg: $ty),*) -> $ret {
-                    $inner($($arg),*)
-                }
-
-                if avx2_cpuid::get() {
-                    // SAFETY: AVX2 support was detected above.
-                    return unsafe { avx2($($arg),*) };
-                }
-            }
-
-            $inner($($arg),*)
-        }
-    };
-}
-
 impl MontgomeryField for BaseField {
     type Lane = i32;
     const MONTGOMERY: Params<i32> = Params::<i32>::new(Self::Q);
@@ -75,7 +47,6 @@ fn ntt_inverse_inner(f: &NttPolynomial) -> Polynomial {
 /// `sum_j a[j] * b[j]`, less `c * d` for a `minus` of `(c, d)`, with pointwise products.
 ///
 /// The terms are accumulated as lanes, so the result is reduced and made canonical once.
-#[inline(always)]
 fn dot_minus_inner(
     a: &[NttPolynomial],
     b: &[NttPolynomial],
@@ -141,14 +112,23 @@ pub(crate) fn ntt_inverse_polynomial(f: &NttPolynomial) -> Polynomial {
     ntt_inverse_inner(f)
 }
 
-dispatch! {
-    /// `sum_j a[j] * b[j]`, less `c * d` for a `minus` of `(c, d)`: FIPS 204 Algorithm 45 over
-    /// a row.
-    fn dot_minus(
-        a: &[NttPolynomial],
-        b: &[NttPolynomial],
-        minus: Option<(&NttPolynomial, &NttPolynomial)>,
-    ) -> NttPolynomial = dot_minus_inner
+/// `sum_j a[j] * b[j]`, less `c * d` for a `minus` of `(c, d)`: FIPS 204 Algorithm 45 over a
+/// row.
+pub(crate) fn dot_minus(
+    a: &[NttPolynomial],
+    b: &[NttPolynomial],
+    minus: Option<(&NttPolynomial, &NttPolynomial)>,
+) -> NttPolynomial {
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    if avx2_cpuid::get() {
+        // SAFETY: AVX2 support was detected above.
+        #[allow(unsafe_code)]
+        return unsafe { avx2::dot_minus(a, b, minus) };
+    }
+    dot_minus_inner(a, b, minus)
 }
 
 pub(crate) trait Ntt {

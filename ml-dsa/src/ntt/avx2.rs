@@ -1,8 +1,9 @@
-//! Algorithms 41 and 42 with AVX2 intrinsics.
+//! Algorithms 41, 42 and 45 with AVX2 intrinsics.
 //!
-//! The arithmetic is the portable one. The layers shorter than a vector move their operands
+//! The arithmetic of the transforms is the portable one. The layers shorter than a vector move their operands
 //! into whole vectors first, which the compiler does not do by itself, and the inverse leaves
-//! its sums unreduced: they at most double per layer, and `2^8 q < 2^31`.
+//! its sums unreduced: they at most double per layer, and `2^8 q < 2^31`. The products of a row
+//! are summed at full width and reduced once, where the portable code reduces each of them.
 
 use crate::algebra::{BaseField, NttPolynomial, Polynomial};
 #[cfg(target_arch = "x86")]
@@ -15,10 +16,11 @@ use module_lattice::{
 };
 
 use arch::{
-    __m256i, _mm256_add_epi32, _mm256_blend_epi32, _mm256_loadu_si256, _mm256_mul_epi32,
-    _mm256_mullo_epi32, _mm256_permute2x128_si256, _mm256_set1_epi32, _mm256_shuffle_epi32,
-    _mm256_srai_epi32, _mm256_srli_epi64, _mm256_sub_epi32, _mm256_sub_epi64,
-    _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+    __m256i, _mm256_add_epi32, _mm256_add_epi64, _mm256_blend_epi32, _mm256_loadu_si256,
+    _mm256_mul_epi32, _mm256_mullo_epi32, _mm256_permute2x128_si256, _mm256_set1_epi32,
+    _mm256_setzero_si256, _mm256_shuffle_epi32, _mm256_srai_epi32, _mm256_srli_epi64,
+    _mm256_sub_epi32, _mm256_sub_epi64, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64,
+    _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
 };
 
 const Q: i32 = BaseField::Q.cast_signed();
@@ -359,11 +361,79 @@ pub(super) fn ntt_inverse(input: &NttPolynomial) -> Polynomial {
     Polynomial::new(montgomery::canonicalize::<BaseField>(&store(v)))
 }
 
+/// Coefficients `8 * i` to `8 * i + 7`.
+#[allow(unsafe_code, reason = "loads from a reference")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn coefficients(f: &NttPolynomial, i: usize) -> __m256i {
+    let lanes: [i32; 8] = core::array::from_fn(|j| f.0.0[8 * i + j].0.cast_signed());
+    // SAFETY: the reference is valid for eight values.
+    unsafe { _mm256_loadu_si256(lanes.as_ptr().cast()) }
+}
+
+/// The products of the even lanes and of the odd lanes, at 64 bits.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn widening_multiply(a: __m256i, b: __m256i) -> (__m256i, __m256i) {
+    (
+        _mm256_mul_epi32(a, b),
+        _mm256_mul_epi32(_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b)),
+    )
+}
+
+/// `a / R mod q` in `(-q, q)` for the even and the odd lanes `a` of eight 64-bit values with
+/// `|a| < 2^31 q`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn montgomery_reduce(even: __m256i, odd: __m256i) -> __m256i {
+    let q = _mm256_set1_epi32(Q);
+    let qinv = _mm256_set1_epi32(BaseField::MONTGOMERY.qinv_multiple(1));
+    // The quotient in the high half of each 64-bit lane.
+    let quotient = |a: __m256i| _mm256_sub_epi64(a, _mm256_mul_epi32(_mm256_mul_epi32(a, qinv), q));
+    _mm256_blend_epi32::<0b1010_1010>(_mm256_srli_epi64::<32>(quotient(even)), quotient(odd))
+}
+
+/// `sum_j a[j] * b[j]`, less `c * d` for a `minus` of `(c, d)`: Algorithm 45 over a row.
+#[target_feature(enable = "avx2")]
+pub(super) fn dot_minus(
+    a: &[NttPolynomial],
+    b: &[NttPolynomial],
+    minus: Option<(&NttPolynomial, &NttPolynomial)>,
+) -> NttPolynomial {
+    const R2: i32 = BaseField::MONTGOMERY.r2();
+
+    assert_eq!(a.len(), b.len(), "operands must have the same length");
+    // Each product is below `q^2`, so the sums stay below `2^31 q`.
+    assert!(a.len() < montgomery::pointwise_max_terms::<BaseField>());
+
+    let r2 = (
+        _mm256_set1_epi32(R2),
+        _mm256_set1_epi32(BaseField::MONTGOMERY.qinv_multiple(R2)),
+    );
+    let mut v: Vectors = [_mm256_setzero_si256(); 32];
+    for (i, v) in v.iter_mut().enumerate() {
+        let (mut even, mut odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        for (a, b) in a.iter().zip(b) {
+            let term = widening_multiply(coefficients(a, i), coefficients(b, i));
+            even = _mm256_add_epi64(even, term.0);
+            odd = _mm256_add_epi64(odd, term.1);
+        }
+        if let Some((c, d)) = minus {
+            let term = widening_multiply(coefficients(c, i), coefficients(d, i));
+            even = _mm256_sub_epi64(even, term.0);
+            odd = _mm256_sub_epi64(odd, term.1);
+        }
+        // The sum over `R`, then times `R`.
+        *v = multiply(montgomery_reduce(even, odd), r2);
+    }
+    NttPolynomial::new(montgomery::canonicalize::<BaseField>(&store(v)))
+}
+
 #[cfg(test)]
 #[allow(unsafe_code, reason = "tests")]
 #[allow(clippy::integer_division_remainder_used, reason = "tests")]
 mod tests {
-    use super::super::{avx2_cpuid, ntt_inner, ntt_inverse_inner};
+    use super::super::{avx2_cpuid, dot_minus_inner, ntt_inner, ntt_inverse_inner};
     use super::*;
     use crate::algebra::Elem;
     use hybrid_array::Array;
@@ -409,6 +479,31 @@ mod tests {
             let f = NttPolynomial::new(Array::from_fn(|i| Elem::new(f[i])));
             // SAFETY: AVX2 support was detected above.
             assert_eq!(unsafe { ntt_inverse(&f) }, ntt_inverse_inner(&f));
+        }
+    }
+
+    #[test]
+    fn dot_minus_matches_portable() {
+        if !avx2_cpuid::get() {
+            return;
+        }
+        let f: [NttPolynomial; 16] = {
+            let mut inputs = inputs().chain(inputs());
+            core::array::from_fn(|_| {
+                let f = inputs.next().expect("enough inputs");
+                NttPolynomial::new(Array::from_fn(|i| Elem::new(f[i])))
+            })
+        };
+        // Rows of the largest values first, then mixed ones.
+        for start in 0..8 {
+            for len in 0..8 {
+                let (a, b) = (&f[start..start + len], &f[start + 1..start + 1 + len]);
+                for minus in [None, Some((&f[start + 7], &f[start + 8]))] {
+                    // SAFETY: AVX2 support was detected above.
+                    let product = unsafe { dot_minus(a, b, minus) };
+                    assert_eq!(product, dot_minus_inner(a, b, minus));
+                }
+            }
         }
     }
 }
