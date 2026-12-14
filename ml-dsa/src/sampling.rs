@@ -181,6 +181,49 @@ const G_BLOCKS: usize = 5;
 #[allow(clippy::integer_division_remainder_used, reason = "public constant")]
 const CANDIDATES: usize = 8 * G_RATE / 3;
 
+/// A SHAKE128 block and a word of padding, so that each candidate is one 32-bit load.
+const BLOCK_BYTES: usize = 8 * (G_RATE + 1);
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
+mod avx2;
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
+cpufeatures::new!(avx2_cpuid, "avx2", "popcnt");
+
+/// Algorithm 14 `CoeffFromThreeBytes` for every candidate of `block`. Those below `q` are
+/// written to the front of `out`, in order, without a branch on each: nearly all of them are.
+/// Returns how many there are; the rest of `out` is unspecified.
+fn accept_scalar(block: &[u8; BLOCK_BYTES], out: &mut [u32; CANDIDATES + 8]) -> usize {
+    let mut n = 0;
+    for i in 0..CANDIDATES {
+        let bytes = block[3 * i..3 * i + 4].try_into().expect("4 bytes");
+        let z = Int::from_le_bytes(bytes) & 0x7f_ffff;
+        out[n] = z;
+        n += usize::from(z < BaseField::Q);
+    }
+    n
+}
+
+/// [`accept_scalar`], eight candidates at a time where the CPU has AVX2.
+fn accept(block: &[u8; BLOCK_BYTES], out: &mut [u32; CANDIDATES + 8]) -> usize {
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    if avx2_cpuid::get() {
+        // SAFETY: AVX2 and POPCNT support was detected above.
+        #[allow(unsafe_code)]
+        return unsafe { avx2::accept(block, out) };
+    }
+    accept_scalar(block, out)
+}
+
 /// Samples the polynomials of `ExpandA` in row-major order, as many at a time as the Keccak
 /// backend permutes in parallel.
 struct ExpandA<'a, I> {
@@ -237,22 +280,16 @@ impl<'a, I: Iterator<Item = &'a mut NttPolynomial>> BackendClosure for ExpandA<'
                     .enumerate()
                 {
                     // The rate and a word of padding, so that each candidate is one 32-bit load.
-                    let mut block = [0u8; 8 * (G_RATE + 1)];
+                    let mut block = [0u8; BLOCK_BYTES];
                     for (chunk, lane) in block.chunks_exact_mut(8).zip(&lanes[..G_RATE]) {
                         chunk.copy_from_slice(&lane[k].to_le_bytes());
                     }
-                    // Algorithm 14 CoeffFromThreeBytes for every candidate of the block, keeping
-                    // those below q without a branch on each: nearly all of them are.
-                    let mut accepted = [Elem::new(0); CANDIDATES + 1];
-                    let mut n = 0;
-                    for i in 0..CANDIDATES {
-                        let bytes = block[3 * i..3 * i + 4].try_into().expect("4 bytes");
-                        let z = Int::from_le_bytes(bytes) & 0x7f_ffff;
-                        accepted[n] = Elem::new(z);
-                        n += usize::from(z < BaseField::Q);
-                    }
+                    let mut accepted = [0; CANDIDATES + 8];
+                    let n = accept(&block, &mut accepted);
                     let n = n.min(256 - *j);
-                    a.0[*j..*j + n].copy_from_slice(&accepted[..n]);
+                    for (a, z) in a.0[*j..*j + n].iter_mut().zip(accepted) {
+                        *a = Elem::new(z);
+                    }
                     *j += n;
                 }
             }
