@@ -177,6 +177,10 @@ const G_RATE: usize = 21;
 /// SHAKE128 blocks squeezed per polynomial before falling back to [`rej_ntt_poly`].
 const G_BLOCKS: usize = 5;
 
+/// Three-byte candidates in a SHAKE128 block.
+#[allow(clippy::integer_division_remainder_used, reason = "public constant")]
+const CANDIDATES: usize = 8 * G_RATE / 3;
+
 /// Samples the polynomials of `ExpandA` in row-major order, as many at a time as the Keccak
 /// backend permutes in parallel.
 struct ExpandA<'a> {
@@ -217,19 +221,24 @@ impl BackendClosure for ExpandA<'_> {
             for _ in 0..G_BLOCKS {
                 par_f1600(&mut states);
                 for ((state, a), j) in states.iter().zip(group.iter_mut()).zip(filled.iter_mut()) {
-                    let mut block = [0u8; 8 * G_RATE];
-                    for (chunk, word) in block.chunks_exact_mut(8).zip(state.iter()) {
+                    // The rate and a word of padding, so that each candidate is one 32-bit load.
+                    let mut block = [0u8; 8 * (G_RATE + 1)];
+                    for (chunk, word) in block.chunks_exact_mut(8).zip(&state[..G_RATE]) {
                         chunk.copy_from_slice(&word.to_le_bytes());
                     }
-                    for chunk in block.chunks_exact(3) {
-                        if *j == 256 {
-                            break;
-                        }
-                        if let Some(x) = coeff_from_three_bytes([chunk[0], chunk[1], chunk[2]]) {
-                            a.0[*j] = x;
-                            *j += 1;
-                        }
+                    // Algorithm 14 CoeffFromThreeBytes for every candidate of the block, keeping
+                    // those below q without a branch on each: nearly all of them are.
+                    let mut accepted = [Elem::new(0); CANDIDATES + 1];
+                    let mut n = 0;
+                    for i in 0..CANDIDATES {
+                        let bytes = block[3 * i..3 * i + 4].try_into().expect("4 bytes");
+                        let z = Int::from_le_bytes(bytes) & 0x7f_ffff;
+                        accepted[n] = Elem::new(z);
+                        n += usize::from(z < BaseField::Q);
                     }
+                    let n = n.min(256 - *j);
+                    a.0[*j..*j + n].copy_from_slice(&accepted[..n]);
+                    *j += n;
                 }
             }
 
