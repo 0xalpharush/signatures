@@ -28,6 +28,11 @@ impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
     pub(crate) fn from_fn(mut f: impl FnMut(usize) -> NttVector<L>) -> Self {
         Self(Array::from_fn(|i| MaybeBox::new(f(i))))
     }
+
+    /// The polynomials in row-major order.
+    pub(crate) fn polynomials_mut(&mut self) -> impl Iterator<Item = &mut NttPolynomial> {
+        self.0.iter_mut().flat_map(|row| row.0.iter_mut())
+    }
 }
 
 impl<K: ArraySize, L: ArraySize> Mul<&NttVector<L>> for &NttMatrix<K, L> {

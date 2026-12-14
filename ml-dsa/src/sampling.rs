@@ -5,6 +5,7 @@ use crate::{
 };
 use ctutils::{CtLt, CtSelect};
 use hybrid_array::Array;
+use keccak::{Backend, BackendClosure, Keccak, ParLanes1600};
 use module_lattice::{ArraySize, Field, Truncate};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
@@ -170,13 +171,131 @@ fn rej_bounded_poly(rho: &[u8], eta: Eta, r: u16) -> Polynomial {
     a
 }
 
+/// SHAKE128 rate in 64-bit words.
+const G_RATE: usize = 21;
+
+/// SHAKE128 blocks squeezed per polynomial before falling back to [`rej_ntt_poly`].
+const G_BLOCKS: usize = 5;
+
+/// Three-byte candidates in a SHAKE128 block.
+#[allow(clippy::integer_division_remainder_used, reason = "public constant")]
+const CANDIDATES: usize = 8 * G_RATE / 3;
+
+/// Algorithm 14 `CoeffFromThreeBytes` for every candidate of `block`. Those below `q` are
+/// written to the front of `out`, in order, without a branch on each: nearly all of them are.
+/// Returns how many there are; the rest of `out` is unspecified.
+fn accept(block: &[u8; 8 * (G_RATE + 1)], out: &mut [Elem; CANDIDATES]) -> usize {
+    let mut n = 0;
+    for i in 0..CANDIDATES {
+        let bytes = block[3 * i..3 * i + 4].try_into().expect("4 bytes");
+        let z = Int::from_le_bytes(bytes) & 0x7f_ffff;
+        // At most `i` candidates were accepted before this one.
+        out[n] = Elem::new(z);
+        n += usize::from(z < BaseField::Q);
+    }
+    n
+}
+
+/// Samples the polynomials of `ExpandA` in row-major order, as many at a time as the Keccak
+/// backend permutes in parallel.
+struct ExpandA<'a, I> {
+    rho: &'a [u8],
+    columns: u8,
+    polys: I,
+}
+
+impl<'a, I: Iterator<Item = &'a mut NttPolynomial>> BackendClosure for ExpandA<'_, I> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn call_once<B: Backend>(self) {
+        let par_f1600 = B::get_par_f1600_lanes();
+        let mut seed = [0u64; 4];
+        for (word, chunk) in seed.iter_mut().zip(self.rho.chunks_exact(8)) {
+            *word = u64::from_le_bytes(chunk.try_into().expect("chunk is 8 bytes"));
+        }
+        // Row and column of the next polynomial.
+        let (mut r, mut s) = (0u8, 0u8);
+
+        let (columns, mut polys) = (self.columns, self.polys);
+        loop {
+            // The next polynomials of the matrix, one per Keccak state.
+            let mut group: Array<Option<&mut NttPolynomial>, B::ParSize1600> =
+                Array::from_fn(|_| polys.next());
+            if group[0].is_none() {
+                break;
+            }
+
+            // Absorb `rho || s || r` with the SHAKE128 padding, all in the first block. Lane `i`
+            // holds word `i` of every state.
+            let mut lanes: ParLanes1600<B> = core::array::from_fn(|_| Array::default());
+            for (lane, word) in lanes.iter_mut().zip(seed) {
+                *lane = Array::from_fn(|_| word);
+            }
+            lanes[G_RATE - 1] = Array::from_fn(|_| 0x80 << 56);
+            let mut index = Array::<(u8, u8), B::ParSize1600>::default();
+            for (word, index) in lanes[4].iter_mut().zip(index.iter_mut()) {
+                *index = (r, s);
+                *word = u64::from(s) | (u64::from(r) << 8) | (0x1f << 16);
+                s += 1;
+                if s == columns {
+                    (r, s) = (r + 1, 0);
+                }
+            }
+
+            let mut filled = Array::<usize, B::ParSize1600>::default();
+            for _ in 0..G_BLOCKS {
+                par_f1600(&mut lanes);
+                for (k, (a, j)) in group
+                    .iter_mut()
+                    .flatten()
+                    .zip(filled.iter_mut())
+                    .enumerate()
+                {
+                    // The rate and a word of padding, so that each candidate is one 32-bit load.
+                    let mut block = [0u8; 8 * (G_RATE + 1)];
+                    for (chunk, lane) in block.chunks_exact_mut(8).zip(&lanes[..G_RATE]) {
+                        chunk.copy_from_slice(&lane[k].to_le_bytes());
+                    }
+                    // Straight into the polynomial while a whole block of candidates fits,
+                    // which is every block but the last.
+                    let n = if let Some(out) = a.0.get_mut(*j..*j + CANDIDATES) {
+                        accept(&block, out.try_into().expect("a block of candidates"))
+                    } else {
+                        let mut accepted = [Elem::new(0); CANDIDATES];
+                        let n = accept(&block, &mut accepted).min(256 - *j);
+                        a.0[*j..*j + n].copy_from_slice(&accepted[..n]);
+                        n
+                    };
+                    *j += n;
+                }
+            }
+
+            // Astronomically unlikely (~10^-44), but required for correctness.
+            for ((a, j), (r, s)) in group
+                .iter_mut()
+                .flatten()
+                .zip(filled.iter())
+                .zip(index.iter())
+            {
+                if *j < 256 {
+                    **a = rej_ntt_poly(self.rho, *r, *s);
+                }
+            }
+        }
+    }
+}
+
 // Algorithm 32 ExpandA
 pub(crate) fn expand_a<K: ArraySize, L: ArraySize>(rho: &[u8]) -> NttMatrix<K, L> {
-    NttMatrix::from_fn(|r| {
-        NttVector::new(Array::from_fn(|s| {
-            rej_ntt_poly(rho, Truncate::truncate(r), Truncate::truncate(s))
-        }))
-    })
+    // Sampled in place: the matrix is 30 KiB for ML-DSA-65, and moving it costs as much as
+    // a tenth of the sampling.
+    let mut matrix = NttMatrix::from_fn(|_| NttVector::default());
+    Keccak::new().with_backend(ExpandA {
+        rho,
+        columns: Truncate::truncate(L::USIZE),
+        polys: matrix.polynomials_mut(),
+    });
+    matrix
 }
 
 // Algorithm 33 ExpandS
