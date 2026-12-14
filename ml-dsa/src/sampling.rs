@@ -181,6 +181,21 @@ const G_BLOCKS: usize = 5;
 #[allow(clippy::integer_division_remainder_used, reason = "public constant")]
 const CANDIDATES: usize = 8 * G_RATE / 3;
 
+/// Algorithm 14 `CoeffFromThreeBytes` for every candidate of `block`. Those below `q` are
+/// written to the front of `out`, in order, without a branch on each: nearly all of them are.
+/// Returns how many there are; the rest of `out` is unspecified.
+fn accept(block: &[u8; 8 * (G_RATE + 1)], out: &mut [Elem; CANDIDATES]) -> usize {
+    let mut n = 0;
+    for i in 0..CANDIDATES {
+        let bytes = block[3 * i..3 * i + 4].try_into().expect("4 bytes");
+        let z = Int::from_le_bytes(bytes) & 0x7f_ffff;
+        // At most `i` candidates were accepted before this one.
+        out[n] = Elem::new(z);
+        n += usize::from(z < BaseField::Q);
+    }
+    n
+}
+
 /// Samples the polynomials of `ExpandA` in row-major order, as many at a time as the Keccak
 /// backend permutes in parallel.
 struct ExpandA<'a, I> {
@@ -241,18 +256,16 @@ impl<'a, I: Iterator<Item = &'a mut NttPolynomial>> BackendClosure for ExpandA<'
                     for (chunk, lane) in block.chunks_exact_mut(8).zip(&lanes[..G_RATE]) {
                         chunk.copy_from_slice(&lane[k].to_le_bytes());
                     }
-                    // Algorithm 14 CoeffFromThreeBytes for every candidate of the block, keeping
-                    // those below q without a branch on each: nearly all of them are.
-                    let mut accepted = [Elem::new(0); CANDIDATES + 1];
-                    let mut n = 0;
-                    for i in 0..CANDIDATES {
-                        let bytes = block[3 * i..3 * i + 4].try_into().expect("4 bytes");
-                        let z = Int::from_le_bytes(bytes) & 0x7f_ffff;
-                        accepted[n] = Elem::new(z);
-                        n += usize::from(z < BaseField::Q);
-                    }
-                    let n = n.min(256 - *j);
-                    a.0[*j..*j + n].copy_from_slice(&accepted[..n]);
+                    // Straight into the polynomial while a whole block of candidates fits,
+                    // which is every block but the last.
+                    let n = if let Some(out) = a.0.get_mut(*j..*j + CANDIDATES) {
+                        accept(&block, out.try_into().expect("a block of candidates"))
+                    } else {
+                        let mut accepted = [Elem::new(0); CANDIDATES];
+                        let n = accept(&block, &mut accepted).min(256 - *j);
+                        a.0[*j..*j + n].copy_from_slice(&accepted[..n]);
+                        n
+                    };
                     *j += n;
                 }
             }
