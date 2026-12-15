@@ -1,3 +1,4 @@
+use crate::ntt::dot_minus;
 use core::ops::Mul;
 use ctutils::{CtEq, CtGt, CtLt, CtSelect};
 use hybrid_array::{
@@ -39,7 +40,25 @@ impl<K: ArraySize, L: ArraySize> Mul<&NttVector<L>> for &NttMatrix<K, L> {
         NttVector::new(
             self.0
                 .iter()
-                .map(|row| montgomery::pointwise_multiply_accumulate(&row.0, &rhs.0))
+                .map(|row| dot_minus(&row.0, &rhs.0, None))
+                .collect(),
+        )
+    }
+}
+
+impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
+    /// `self * v - c * t`, without reducing the two products separately.
+    pub(crate) fn mul_sub(
+        &self,
+        v: &NttVector<L>,
+        c: &NttPolynomial,
+        t: &NttVector<K>,
+    ) -> NttVector<K> {
+        NttVector::new(
+            self.0
+                .iter()
+                .zip(t.0.iter())
+                .map(|(row, t)| dot_minus(&row.0, &v.0, Some((c, t))))
                 .collect(),
         )
     }
@@ -81,9 +100,8 @@ const _: () = assert!(((BaseField::Q - 1 + 127) >> 7) * 11_275 + (1 << 23) < 1 <
 
 /// Algorithm 37 `HighBits` per coefficient, with the FIPS 204 reference rounding: 32-bit
 /// multiplies, no division. The wrap mask goes through a barrier so LLVM cannot branch on it.
-/// Out of line to keep its arrays off the caller's stack.
-#[inline(never)]
-pub(crate) fn high_bits_array<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> [u32; 256] {
+#[inline(always)]
+pub(crate) fn high_bits_array_inline<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> [u32; 256] {
     const { assert!(TwoGamma2::U32 == TWO_GAMMA2_44 || TwoGamma2::U32 == TWO_GAMMA2_65_87) };
     let mut r1: [u32; 256] = core::array::from_fn(|i| {
         let a1 = (x[i].0 + 127) >> 7;
@@ -110,11 +128,19 @@ pub(crate) fn high_bits_array<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> [u32; 256
     r1
 }
 
+/// [`high_bits_array_inline`], out of line to keep its arrays off the caller's stack.
+#[inline(never)]
+pub(crate) fn high_bits_array<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> [u32; 256] {
+    high_bits_array_inline::<TwoGamma2>(x)
+}
+
 /// Algorithm 36 `Decompose` per coefficient, with `r0` canonical. Where `r1` wrapped to 0,
 /// `r0 = r` is already the canonical form of `r - q`.
-#[inline(never)]
-pub(crate) fn decompose_array<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> ([u32; 256], [u32; 256]) {
-    let r1 = high_bits_array::<TwoGamma2>(x);
+#[inline(always)]
+pub(crate) fn decompose_array_inline<TwoGamma2: Unsigned>(
+    x: &[Elem; 256],
+) -> ([u32; 256], [u32; 256]) {
+    let r1 = high_bits_array_inline::<TwoGamma2>(x);
     // `r - r1 * 2 * gamma2`, plus `q` when negative.
     let mut r0: [u32; 256] = core::array::from_fn(|i| {
         x[i].0
@@ -127,6 +153,12 @@ pub(crate) fn decompose_array<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> ([u32; 25
         *r = r.wrapping_add(n & BaseField::Q);
     }
     (r1, r0)
+}
+
+/// [`decompose_array_inline`], out of line.
+#[inline(never)]
+pub(crate) fn decompose_array<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> ([u32; 256], [u32; 256]) {
+    decompose_array_inline::<TwoGamma2>(x)
 }
 
 /// Largest `|x mod+- q|`. Each mask array goes through a barrier, so no select depends on a
@@ -393,6 +425,30 @@ mod test {
     type Mod = <MlDsa65 as ParameterSet>::TwoGamma2;
     const MOD: u32 = Mod::U32;
     const MOD_ELEM: Elem = Elem::new(MOD);
+
+    #[test]
+    fn mul_sub_matches_separate_products() {
+        use hybrid_array::typenum::{U5, U6};
+
+        // Coefficients over the whole field, the largest included.
+        let mut state = 0x6d6c_2d64_7361_u64;
+        let mut poly = || {
+            NttPolynomial::new(Array::from_fn(|i| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let x = u32::try_from(state >> 33).expect("31 bits") % BaseField::Q;
+                Elem::new(if i % 64 == 0 { BaseField::Q - 1 } else { x })
+            }))
+        };
+        let mut vector5 = || NttVector::<U5>::new(Array::from_fn(|_| poly()));
+        let a = NttMatrix::<U6, U5>::from_fn(|_| vector5());
+        let v = vector5();
+        let c = poly();
+        let t = NttVector::<U6>::new(Array::from_fn(|_| poly()));
+
+        assert_eq!(a.mul_sub(&v, &c, &t), &(&a * &v) - &(&c * &t));
+    }
 
     #[test]
     fn mod_plus_minus() {
