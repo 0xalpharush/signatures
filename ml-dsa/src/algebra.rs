@@ -162,8 +162,9 @@ pub(crate) fn high_bits_array_inline<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> [u
     r1
 }
 
-/// [`high_bits_array_inline`], out of line to keep its arrays off the caller's stack.
+/// [`high_bits_array_inline`], out of line.
 #[inline(never)]
+#[cfg(test)]
 pub(crate) fn high_bits_array<TwoGamma2: Unsigned>(x: &[Elem; 256]) -> [u32; 256] {
     high_bits_array_inline::<TwoGamma2>(x)
 }
@@ -274,6 +275,7 @@ fn power2round_array(x: &[Elem; 256]) -> ([u32; 256], [u32; 256]) {
 }
 
 /// Adds `q` to each coefficient of `x` that stands for a negative value: `[-q, q)` to `[0, q)`.
+#[inline(always)]
 fn add_q_if_negative(x: &mut [Elem; 256]) {
     let mut negative = [0u32; 256];
     for (negative, x) in negative.iter_mut().zip(x.iter()) {
@@ -350,9 +352,9 @@ pub(crate) fn decompose<K: ArraySize, TwoGamma2: Unsigned>(r1: &mut Vector<K>, r
 }
 
 /// Replaces `r` with its low bits and writes its high bits to `r1`.
-#[inline(never)]
-fn decompose_coefficients<TwoGamma2: Unsigned>(r1: &mut [Elem; 256], r: &mut [Elem; 256]) {
-    let high = high_bits_array::<TwoGamma2>(r);
+#[inline(always)]
+fn decompose_coefficients_inline<TwoGamma2: Unsigned>(r1: &mut [Elem; 256], r: &mut [Elem; 256]) {
+    let high = high_bits_array_inline::<TwoGamma2>(r);
     // `r - r1 * 2 * gamma2`, plus `q` when negative. Where `r1` wrapped to 0, `r0 = r` is
     // already the canonical form of `r - q`.
     for ((r, r1), high) in r.iter_mut().zip(r1.iter_mut()).zip(&high) {
@@ -360,6 +362,28 @@ fn decompose_coefficients<TwoGamma2: Unsigned>(r1: &mut [Elem; 256], r: &mut [El
         *r1 = Elem::new(*high);
     }
     add_q_if_negative(r);
+}
+
+/// [`decompose_coefficients_inline`], compiled for AVX2 as well and run that way where the CPU
+/// supports it. Out of line to keep its arrays off the signer's stack.
+#[inline(never)]
+fn decompose_coefficients<TwoGamma2: Unsigned>(r1: &mut [Elem; 256], r: &mut [Elem; 256]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::ntt::has_avx2() {
+        #[target_feature(enable = "avx2")]
+        fn avx2<TwoGamma2: Unsigned>(r1: &mut [Elem; 256], r: &mut [Elem; 256]) {
+            decompose_coefficients_inline::<TwoGamma2>(r1, r);
+        }
+
+        #[allow(unsafe_code)]
+        // SAFETY: AVX2 support was detected above.
+        unsafe {
+            avx2::<TwoGamma2>(r1, r);
+        }
+        return;
+    }
+
+    decompose_coefficients_inline::<TwoGamma2>(r1, r);
 }
 
 #[cfg(test)]
